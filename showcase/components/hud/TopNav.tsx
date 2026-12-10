@@ -8,7 +8,7 @@ import { cn } from "@/lib/utils";
 import { scrollToSection } from "@/components/providers/SmoothScroll";
 import { RequestDemoModal } from "@/components/ui/RequestDemoModal";
 
-const REPO_URL = "https://github.com/MohithChandra07/Control-Plane-AIC";
+const REPO_URL = "https://github.com/VEDAVIKASD/ControlPLANE";
 
 const NAV_LINKS = [
   { label: "Platform", section: 0 },
@@ -42,13 +42,6 @@ export function TopNav() {
             </span>
           </span>
         </a>
-
-        <div className="hidden shrink-0 items-center gap-1.5 rounded-full border border-verdict-allow/25 bg-verdict-allow/[0.07] px-2 py-1 md:flex">
-          <span className="h-1.5 w-1.5 shrink-0 animate-pulse-dot rounded-full bg-verdict-allow" />
-          <span className="whitespace-nowrap font-mono text-[9px] uppercase tracking-[0.08em] text-verdict-allow/90">
-            Live Stream Connected
-          </span>
-        </div>
 
         <nav className="hidden items-center gap-2.5 lg:flex" aria-label="Primary">
           {NAV_LINKS.map((link) => (

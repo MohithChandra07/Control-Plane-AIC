@@ -124,22 +124,19 @@ export function GatewayDemo() {
       setAuditMessage("Checking the audit ledger for this request…");
       try {
         const requestId = data.controlplane.request_id;
-        const auditResponse = await fetch(`/api/events/${encodeURIComponent(requestId)}`, {
+        const auditResponse = await fetch(`/api/gateway/receipt/${encodeURIComponent(requestId)}?policy=${tenantId}`, {
           method: "GET",
           cache: "no-store",
           headers: { Accept: "application/json" },
         });
         if (auditResponse.ok) {
           const auditPayload: unknown = await auditResponse.json().catch(() => null);
-          const auditRecord = auditPayload && typeof auditPayload === "object"
-            ? (auditPayload as Record<string, unknown>).request
-            : null;
-          const persistedId = auditRecord && typeof auditRecord === "object"
-            ? (auditRecord as Record<string, unknown>).request_id
-            : null;
-          if (persistedId === requestId) {
-            setAuditVerification("confirmed");
-            setAuditMessage("Confirmed: the audit API returned the persisted request record.");
+          const receipt = auditPayload as {request_id?: string; persisted?: boolean; chain?: string} | null;
+          if (receipt?.request_id === requestId && receipt.persisted === true) {
+            setAuditVerification(receipt.chain === "failed" ? "failed" : "confirmed");
+            setAuditMessage(receipt.chain === "verified" ? "Record persisted. The hash chain through the request row was verified."
+              : receipt.chain === "failed" ? "Record persisted. Hash-chain verification failed."
+              : "Record persisted. Chain verification unavailable.");
           } else {
             setAuditVerification("failed");
             setAuditMessage("The audit endpoint responded, but its record did not match this request ID.");
@@ -305,7 +302,8 @@ export function GatewayDemo() {
                   <div><dt className="text-[10px] uppercase tracking-[0.14em] text-white/35">Tenant</dt><dd className="mt-1 font-mono text-xs text-white/75">{metadata.tenant_id ?? tenantId}</dd></div>
                   <div><dt className="text-[10px] uppercase tracking-[0.14em] text-white/35">Model reported by gateway</dt><dd className="mt-1 break-all font-mono text-xs text-white/75">{metadata.model_used ?? result.model ?? "Not reported"}</dd></div>
                   <div><dt className="text-[10px] uppercase tracking-[0.14em] text-white/35">Adaptive scrutiny tier</dt><dd className="mt-1 font-mono text-xs text-white/75">{typeof metadata.tier === "number" ? metadata.tier : "Not reported"}</dd></div>
-                  <div><dt className="text-[10px] uppercase tracking-[0.14em] text-white/35">Claims recorded</dt><dd className="mt-1 font-mono text-xs text-white/75">{metadata.claims?.length ?? 0}</dd></div>
+                  <div><dt>Total provider tokens</dt><dd>{result.usage?.total_tokens ?? "Unavailable"}</dd></div>
+                  <div><dt className="text-[10px] uppercase tracking-[0.14em] text-white/35">Claims evaluated</dt><dd className="mt-1 font-mono text-xs text-white/75">{metadata.claims?.length ?? 0}</dd></div>
                   <div><dt className="text-[10px] uppercase tracking-[0.14em] text-white/35">Injection detections</dt><dd className="mt-1 font-mono text-xs text-white/75">{metadata.injection_detections?.length ?? 0}</dd></div>
                   <div><dt className="text-[10px] uppercase tracking-[0.14em] text-white/35">Tool calls returned</dt><dd className="mt-1 font-mono text-xs text-white/75">{metadata.tool_calls?.length ?? 0}</dd></div>
                   <div className="sm:col-span-2">
@@ -315,7 +313,7 @@ export function GatewayDemo() {
                       auditVerification === "confirmed" ? "text-emerald-300" :
                       auditVerification === "checking" ? "text-amber-300" : "text-amber-200",
                     )}>
-                      {auditVerification === "confirmed" ? "AUDIT CONFIRMED" :
+                      {auditVerification === "confirmed" ? "RECORD PERSISTED" :
                        auditVerification === "checking" ? "AUDIT CHECKING" :
                        auditVerification === "not_found" ? "AUDIT NOT FOUND" :
                        auditVerification === "failed" ? "AUDIT UNVERIFIED" : "AUDIT NOT CHECKED"}

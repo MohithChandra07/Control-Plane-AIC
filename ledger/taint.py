@@ -68,7 +68,7 @@ def _numbers_in_text(text: str) -> set[str]:
 
 
 async def find_taint(
-    session: AsyncSession, conversation_id: str | None, value: Any
+    session: AsyncSession, conversation_id: str | None, value: Any, *, tenant_id: str
 ) -> TaintMatch | None:
     """Returns the earliest prior claim in `conversation_id` whose text
     asserts the same numeric value, if that claim's verdict was
@@ -83,7 +83,7 @@ async def find_taint(
 
     result = await session.execute(
         select(AuditEvent)
-        .where(AuditEvent.conversation_id == conversation_id)
+        .where(AuditEvent.conversation_id == conversation_id, AuditEvent.tenant_id == tenant_id)
         .where(AuditEvent.claim_id.is_not(None))
         .where(AuditEvent.verdict.in_(_TAINTED_VERDICTS))
         .order_by(AuditEvent.id)

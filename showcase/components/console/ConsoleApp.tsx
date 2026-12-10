@@ -94,7 +94,7 @@ const FALLBACK_POLICIES: LivePolicy[] = [
 ];
 
 type Tab = "overview" | "interactions" | "policy" | "scrutiny" | "review";
-type Mode = "checking" | "live" | "demo";
+type Mode = "checking" | "live" | "demo" | "offline";
 
 interface Row {
   requestId: string;
@@ -186,8 +186,8 @@ export function ConsoleApp() {
   const [probeError, setProbeError] = useState<string | null>(null);
   const [tab, setTab] = useState<Tab>("overview");
   const [tenant, setTenant] = useState("");
-  const [tenants, setTenants] = useState<string[]>(TENANTS);
-  const [policies, setPolicies] = useState<LivePolicy[]>(FALLBACK_POLICIES);
+  const [tenants, setTenants] = useState<string[]>([]);
+  const [policies, setPolicies] = useState<LivePolicy[]>([]);
 
   const [demoRequests, setDemoRequests] = useState(MOCK_REQUESTS);
   const [liveRows, setLiveRows] = useState<Row[] | null>(null);
@@ -247,12 +247,12 @@ export function ConsoleApp() {
         if (cancelled) return;
         setMode("live");
         setProbeError(null);
-        if (t.length) setTenants(Array.from(new Set([...TENANTS, ...t])));
+        setTenants(t);
         consoleApi.policies().then((p) => !cancelled && p.length && setPolicies(p)).catch(() => {});
       })
       .catch((err) => {
         if (cancelled) return;
-        setMode("demo");
+        setMode("offline");
         setProbeError(err instanceof Error ? err.message : String(err));
       });
     return () => {
@@ -263,6 +263,13 @@ export function ConsoleApp() {
   useEffect(() => {
     if (mode !== "live") return;
     let cancelled = false;
+    setLiveRows(null);
+    setLiveSummary(null);
+    function failed(error: unknown) {
+      if (cancelled) return;
+      setProbeError(error instanceof Error ? error.message : "Ledger read failed");
+      setMode("offline");
+    }
     consoleApi
       .summary(tenant || undefined)
       .then((s) => {
@@ -280,7 +287,7 @@ export function ConsoleApp() {
           p95: s.latency_ms.p95 ?? 0,
         });
       })
-      .catch(() => {});
+      .catch(failed);
     consoleApi
       .events({ tenant: tenant || undefined, decision: decisionFilter || undefined, limit: 10, offset: page * 10 })
       .then(
@@ -296,7 +303,7 @@ export function ConsoleApp() {
             }))
           )
       )
-      .catch(() => !cancelled && setLiveRows([]));
+      .catch(failed);
     return () => {
       cancelled = true;
     };
@@ -412,6 +419,16 @@ export function ConsoleApp() {
     if (selectedMock) setReviewed((x) => ({ ...x, [selectedMock.requestId]: agree }));
   }
 
+  if (mode === "checking" || mode === "offline" || (isLive && (!liveSummary || !liveRows))) {
+    return <main className="cp-console-shell"><section className="cp-main">
+      <a href="/">Back to showcase</a><h1>Governance console</h1>
+      <p role="status">{mode === "offline" ? probeError || "Ledger unavailable" : "Loading audit data…"}</p>
+      {mode === "offline" && <><button onClick={retryProbe}>Reconnect</button>{" "}
+        <button onClick={() => { setTenant(""); setTenants(TENANTS); setPolicies(FALLBACK_POLICIES); setMode("demo"); }}>
+          View synthetic demo
+        </button></>}
+    </section></main>;
+  }
   return (
     <div className="cp-console-shell">
       <header className="cp-console-topbar">
@@ -429,7 +446,7 @@ export function ConsoleApp() {
         </div>
         <div className="cp-top-actions">
           <div className={`cp-live ${isLive ? "" : "cp-status-demo"}`} style={!isLive ? { color: "#e0b25c", background: "#1c1608", borderColor: "#43350f" } : undefined}>
-            <span style={!isLive ? { background: "#e0b25c" } : undefined} /> {isLive ? "Audit ledger connected" : mode === "checking" ? "Connecting…" : "Demo data"}
+            <span style={!isLive ? { background: "#e0b25c" } : undefined} /> {isLive ? "Audit ledger connected" : "Synthetic demo"}
           </div>
           <select value={tenant} onChange={(e) => selectTenant(e.target.value)}>
             <option value="">All tenants</option>
@@ -439,7 +456,7 @@ export function ConsoleApp() {
               </option>
             ))}
           </select>
-          <a href="https://github.com/MohithChandra07/Control-Plane-AIC" target="_blank" rel="noreferrer" className="cp-icon-btn" aria-label="GitHub">
+          <a href="https://github.com/VEDAVIKASD/ControlPLANE" target="_blank" rel="noreferrer" className="cp-icon-btn" aria-label="GitHub">
             <Github size={16} />
           </a>
         </div>
@@ -464,9 +481,7 @@ export function ConsoleApp() {
           <span>
             {isLive
               ? "Connected to console/backend (via /api) — every number below is a live query against the audit ledger."
-              : mode === "checking"
-                ? "Checking for a running console/backend via the /api proxy…"
-                : "No console/backend reachable via the /api proxy — showing deterministic showcase data instead."}
+              : "Synthetic demonstration selected. All activity shown here is illustrative."}
             {!isLive && probeError && (
               <>
                 {" "}
@@ -474,7 +489,7 @@ export function ConsoleApp() {
               </>
             )}
           </span>
-          {!isLive && mode !== "checking" && (
+          {!isLive && (
             <button
               type="button"
               onClick={retryProbe}

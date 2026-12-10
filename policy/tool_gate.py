@@ -55,7 +55,7 @@ async def gate_tool_call(
     for arg_name in spec.tainted_args:
         if arg_name not in arguments:
             continue
-        match = await find_taint(session, conversation_id, arguments[arg_name])
+        match = await find_taint(session, conversation_id, arguments[arg_name], tenant_id=policy.tenant_id)
         if match is not None:
             tainted[arg_name] = match
 

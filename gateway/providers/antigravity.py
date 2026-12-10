@@ -203,13 +203,13 @@ class AntigravityProvider(Provider):
         upstream_usage = result.get("usage")
         usage = upstream_usage if isinstance(upstream_usage, dict) else {}
 
-        def token_count(*keys: str) -> int:
+        def token_count(*keys: str) -> int | None:
             for key in keys:
                 value = usage.get(key)
                 if isinstance(value, int) and not isinstance(value, bool):
                     if value >= 0:
                         return value
-            return 0
+            return None
 
         input_tokens = token_count(
             "total_input_tokens",
@@ -223,7 +223,7 @@ class AntigravityProvider(Provider):
         )
         total_tokens = token_count("total_tokens")
 
-        if total_tokens == 0:
+        if total_tokens is None and input_tokens is not None and output_tokens is not None:
             total_tokens = input_tokens + output_tokens
 
         response_agent = result.get("agent")

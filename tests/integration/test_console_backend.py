@@ -52,7 +52,7 @@ def test_tenants_endpoint_lists_seen_tenants(tmp_path):
     with _console_client(db_path) as client:
         response = client.get("/api/tenants")
     assert response.status_code == 200
-    assert set(response.json()) == {"customer_support", "internal_copilot"}
+    assert set(response.json()) == {"customer_support", "internal_copilot", "regulated_agent"}
 
 
 def test_summary_reports_real_decision_counts(tmp_path):
@@ -287,7 +287,8 @@ def test_demo_request_succeeds_even_if_visitor_confirmation_fails(tmp_path, monk
     assert calls == ["sales@example.com", "ada@example.com"]
 
 
-def test_demo_seed_appends_labelled_events_and_is_idempotent(tmp_path):
+def test_demo_seed_appends_labelled_events_and_is_idempotent(tmp_path, monkeypatch):
+    monkeypatch.setenv("CONTROLPLANE_DEMO_SEED", "1")
     import asyncio
 
     from ledger.db import init_models
@@ -315,7 +316,7 @@ def test_demo_seed_appends_labelled_events_and_is_idempotent(tmp_path):
         assert second.json()["status"] == "already_loaded"
 
         tenants = client.get("/api/tenants").json()
-        assert set(tenants) == {"customer_support", "internal_copilot", "regulated_agent"}
+        assert set(tenants) == {prefix + policy for prefix in ("", "demo-") for policy in ("customer_support", "internal_copilot", "regulated_agent")}
 
         events = client.get("/api/events?limit=100").json()
         assert len(events) == 12

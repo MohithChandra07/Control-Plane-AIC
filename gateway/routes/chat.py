@@ -22,8 +22,7 @@ Phase 3 scope, on top of Phase 2's response governance:
     ever sees it. Never applied to "user"/"system" messages, which are
     the actual conversation participants, not retrieved content.
 
-Only `choices[0].message` is governed; other choices (n>1) pass through
-ungoverned -- multi-choice is out of scope.
+The endpoint supports one non-streaming completion per request.
 """
 
 from __future__ import annotations
@@ -36,6 +35,7 @@ from fastapi import APIRouter, HTTPException, Request
 from sqlalchemy import select
 
 from detectors.injection import detect_injection, is_untrusted_role, neutralize
+from gateway.access import principal
 from gateway.middleware.cost_breaker import estimate_tokens
 from gateway.providers.synthetic_demo import SyntheticDemoProvider
 from gateway.providers.base import ProviderError
@@ -49,7 +49,7 @@ from policy.engine import (
     decision_rank,
     remediation_to_decision,
 )
-from policy.models import FailMode, Policy, Remediation
+from policy.models import Policy, Remediation
 from policy.tool_gate import ToolCallDecision, gate_tool_call
 
 router = APIRouter()
@@ -154,15 +154,35 @@ async def chat_completions(request: Request):
     # The explicit demo route uses a local deterministic provider, but still
     # runs through this same governance, remediation, and audit pipeline.
     demo_mode = request.url.path.rstrip("/") == "/v1/demo/chat/completions"
-    body = await request.json()
-    if not isinstance(body, dict) or "messages" not in body:
+    try:
+        body = await request.json()
+    except (ValueError, UnicodeError):
+        raise HTTPException(status_code=400, detail="Invalid JSON") from None
+    if not isinstance(body, dict) or not isinstance(body.get("messages"), list) or not body["messages"]:
         raise HTTPException(status_code=400, detail="request body must include 'messages'")
 
+    if body.get("n", 1) != 1 or body.get("stream", False):
+        raise HTTPException(status_code=422, detail="Only one non-streaming completion is supported")
     request_id = request.headers.get("x-request-id", str(uuid.uuid4()))
+    identity = principal(request)
     tenant_id = _resolve_tenant(request, body)
+    if identity:
+        if identity.role not in {"gateway", "playground", "operator"}:
+            raise HTTPException(403, "Gateway credential required")
+        requested = request.headers.get("x-controlplane-tenant") or _extension_field(body, "tenant")
+        if requested and requested != identity.tenant:
+            raise HTTPException(403, "Tenant access denied")
+        tenant_id = identity.tenant
+        if demo_mode and not tenant_id.startswith("demo-"):
+            raise HTTPException(403, "Synthetic requests require a demonstration tenant")
+        if identity.role == "playground" and not tenant_id.startswith("demo-"):
+            raise HTTPException(403, "Invalid playground scope")
 
     policies: dict[str, Policy] = request.app.state.policies
-    base_policy = policies.get(tenant_id)
+    policy_key = tenant_id.removeprefix("demo-") if identity and tenant_id.startswith("demo-") else tenant_id
+    base_policy = policies.get(policy_key)
+    if base_policy and tenant_id != policy_key:
+        base_policy = base_policy.model_copy(update={"tenant_id": tenant_id})
     if base_policy is None:
         raise HTTPException(status_code=400, detail=f"unknown tenant '{tenant_id}'")
 
@@ -175,7 +195,7 @@ async def chat_completions(request: Request):
 
     # --- Cost circuit breaker (Scene 5): checked before any provider call. ---
     tokens = estimate_tokens(_prompt_text(body))
-    if not demo_mode and not request.app.state.cost_breaker.check_and_record(tenant_id, tokens, policy.cost_breaker):
+    if not request.app.state.cost_breaker.check_and_record(tenant_id, tokens, policy.cost_breaker):
         latency_ms = (time.perf_counter() - start) * 1000
         async with sessionmaker() as session:
             await AuditLedger(session).record(
@@ -218,10 +238,13 @@ async def chat_completions(request: Request):
         else requested_model
     )
     upstream_response, error = await _call_model(provider, upstream_payload, first_model)
+    if error is None and (not isinstance(upstream_response, dict) or _message(upstream_response) is None):
+        error = "Provider returned an invalid completion"
     if error is None and isinstance(upstream_response, dict):
         model_used = upstream_response.get("model") or first_model
     else:
         model_used = first_model
+    calls = [upstream_response]
     governance: GovernanceResult | None = None
     if error is None:
         content = _message_content(upstream_response)
@@ -232,28 +255,30 @@ async def chat_completions(request: Request):
         error is None
         and policy.model_routing.enabled
         and routing_supported
+        and first_model != policy.model_routing.escalation_model
         and governance is not None
         and governance.decision in (Decision.ESCALATE, Decision.BLOCK)
     ):
         escalated_response, escalated_error = await _call_model(
             provider, upstream_payload, policy.model_routing.escalation_model
         )
-        if escalated_error is None:
+        calls.append(escalated_response)
+        if escalated_error is None and isinstance(escalated_response, dict) and _message(escalated_response) is not None:
             content = _message_content(escalated_response)
             escalated_governance = (
                 governance_engine.evaluate(content, policy, turn_id=turn_id) if content is not None else None
             )
-            first_response_model = upstream_response.get("model") if isinstance(upstream_response, dict) else None
             upstream_response = escalated_response
             governance = escalated_governance
             model_used = escalated_response.get("model") or policy.model_routing.escalation_model
-            rerouted = bool(first_response_model and model_used != first_response_model)
+            rerouted = first_model != policy.model_routing.escalation_model
         # If the escalation call itself fails, we keep the cheap model's
         # (already flagged/remediated) response rather than losing the
         # turn entirely -- the flagged decision still applies below.
 
     if error is None:
         assert upstream_response is not None
+        upstream_response["choices"] = upstream_response.get("choices", [])[:1]
         message = _message(upstream_response)
         if message is not None and governance is not None:
             message["content"] = governance.final_text
@@ -289,9 +314,7 @@ async def chat_completions(request: Request):
                     if decision_rank(bucket) > decision_rank(decision_value):
                         decision_value = bucket
 
-                    drop = tool_decision.decision == Remediation.BLOCK or (
-                        tool_decision.decision == Remediation.ESCALATE and policy.fail_mode == FailMode.CLOSED
-                    )
+                    drop = tool_decision.decision in {Remediation.BLOCK, Remediation.ESCALATE} or decision_value == Decision.BLOCK
                     if not drop:
                         kept_calls.append(call)
 
@@ -321,6 +344,13 @@ async def chat_completions(request: Request):
         "routing_supported": routing_supported,
         "rerouted": rerouted,
     }
+    reported = [call.get("usage") if isinstance(call, dict) else None for call in calls]
+    usage = {}
+    for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+        values = [item.get(key) if isinstance(item, dict) else None for item in reported]
+        usage[key] = sum(values) if all(type(value) is int and value >= 0 for value in values) else None
+    request_action["usage"] = usage
+    request_action["source"] = "synthetic" if demo_mode else "playground" if tenant_id.startswith("demo-") else "gateway"
     if injection_detections:
         request_action["injection_detected"] = True
         request_action["injection_matches"] = injection_detections
@@ -341,7 +371,7 @@ async def chat_completions(request: Request):
                 latency_ms=latency_ms,
                 error=error,
                 action=request_action or None,
-            )
+            ), commit=False
         )
         if governance is not None:
             for claim in governance.claims:
@@ -355,13 +385,13 @@ async def chat_completions(request: Request):
                         conversation_id=conversation_id,
                         turn_id=turn_id,
                         claim_id=claim.claim_id,
-                        claim_text=claim.text,
+                        claim_text=None if claim.remediation in {Remediation.REMOVE, Remediation.BLOCK, Remediation.REDACT} else claim.text,
                         verdict=claim.verdict.value if claim.verdict else None,
                         risk_labels=claim.risk.model_dump(),
                         provenance=claim.provenance.model_dump() if claim.provenance else None,
                         taint_status=claim.taint_status,
                         remediation=claim.remediation.value if claim.remediation else None,
-                    )
+                    ), commit=False
                 )
         for tool_decision in tool_decisions:
             await ledger.record(
@@ -381,13 +411,16 @@ async def chat_completions(request: Request):
                             arg: match.claim_id for arg, match in tool_decision.tainted_args.items()
                         },
                     },
-                )
+                ), commit=False
             )
+
+        await session.commit()
 
     if error is not None:
         raise HTTPException(status_code=502, detail=f"upstream provider error: {error}")
 
     assert upstream_response is not None
+    upstream_response["usage"] = usage
     upstream_response["controlplane"] = {
         "request_id": request_id,
         "tenant_id": tenant_id,
@@ -405,7 +438,7 @@ async def chat_completions(request: Request):
         "claims": [
             {
                 "claim_id": c.claim_id,
-                "text": c.text,
+                "text": None if c.remediation in {Remediation.REMOVE, Remediation.BLOCK, Remediation.REDACT} else c.text,
                 "verdict": c.verdict.value if c.verdict else None,
                 "risk_labels": c.risk.active_labels(),
                 "risk": c.risk.model_dump(),
