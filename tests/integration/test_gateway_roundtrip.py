@@ -76,8 +76,9 @@ def test_clean_request_is_allowed_and_audited(tmp_path):
     assert body["choices"][0]["message"]["content"] == "Thanks for reaching out! How can I help you today?"
     assert body["controlplane"]["decision"] == "ALLOW"
     assert body["controlplane"]["tenant_id"] == "customer_support"
+    from policy.loader import load_policy
     assert provider.last_payload == {
-        "model": "gpt-4o-mini",
+        "model": load_policy("customer_support").model_routing.cheap_model,
         "messages": [{"role": "user", "content": "Hi"}],
     }
 

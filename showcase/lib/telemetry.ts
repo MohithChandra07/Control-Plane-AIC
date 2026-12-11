@@ -10,7 +10,6 @@
  * Sources:
  *   bench/results/benchmark_results.json  — `python -m bench.harness.run_benchmark`
  *   bench/results/appetite_sweep_results.json — `python -m bench.harness.run_appetite_sweep`
- *   test suite total — `pytest -q`, 150 passed
  */
 
 export interface Metric {
@@ -23,27 +22,22 @@ export interface Metric {
 /** Header telemetry pills. */
 export const HEADLINE_METRICS: Metric[] = [
   {
-    label: "Tier 0 gate p50",
+    label: "Benchmark · Tier 0 p50",
     value: "1.71",
     unit: "ms",
-    source: "bench/results/benchmark_results.json → ALWAYS_SHALLOW.latency_ms.p50",
+    source: "Snapshot committed 2026-08-31 · bench/results/benchmark_results.json → ALWAYS_SHALLOW.latency_ms.p50",
   },
   {
     label: "Adaptive p95",
     value: "2.87",
     unit: "ms",
-    source: "bench/results/benchmark_results.json → ADAPTIVE.latency_ms.p95",
+    source: "Snapshot committed 2026-08-31 · bench/results/benchmark_results.json → ADAPTIVE.latency_ms.p95",
   },
   {
     label: "Calibration ECE",
     value: "0.160",
     source:
       "bench/results/benchmark_results.json → ALWAYS_DEEP.hallucination_calibration.ece (n=320)",
-  },
-  {
-    label: "Tests passing",
-    value: "150",
-    source: "pytest -q — 150 passed",
   },
 ];
 

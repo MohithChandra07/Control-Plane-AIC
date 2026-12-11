@@ -48,3 +48,9 @@ CREATE TABLE IF NOT EXISTS tenant_settings (
     updated_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_by   VARCHAR(128)
 );
+
+CREATE TABLE IF NOT EXISTS request_reservations (
+    tenant_id VARCHAR(64) NOT NULL,
+    request_id VARCHAR(64) NOT NULL,
+    PRIMARY KEY (tenant_id, request_id)
+);

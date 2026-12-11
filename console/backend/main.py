@@ -36,14 +36,17 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 
 import httpx
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from bench.metrics.metrics import percentile
-from ledger.audit import AuditLedger, AuditRecord
+from fastapi.responses import JSONResponse
+
+from gateway.access import hosted, principal, tenant_scope
+from ledger.audit import AuditLedger, AuditRecord, verify_chain
 from ledger.db import get_engine, get_sessionmaker
 from ledger.models import AuditEvent, TenantSetting
 from policy.loader import load_all_policies
@@ -291,8 +294,100 @@ def create_app(*, engine: AsyncEngine | None = None) -> FastAPI:
 
         return {"status": "received"}
 
+    @app.post("/api/demo/seed")
+    async def seed_demo_data(request: Request):
+        """Append a small, clearly labelled demo workload to the real audit ledger.
+
+        Demo rows use the same AuditLedger writer as gateway rows, so their
+        hashes chain into the existing ledger. The endpoint is idempotent: it
+        does not repeatedly append the same starter dataset. Because the ledger
+        is append-only, this endpoint deliberately does not offer destructive reset.
+        """
+        if hosted() or os.getenv("CONTROLPLANE_DEMO_SEED") != "1":
+            raise HTTPException(403, "Seeding requires an explicitly enabled local demonstration database")
+        tenant_scope(request, write=True)
+        demo_tenants = {
+            "customer_support": "customer_support",
+            "internal_copilot": "internal_copilot",
+            "regulated_agent": "regulated_agent",
+        }
+        scenarios = [
+            ("customer_support", "ALLOW", 42.0, "The support team is available Monday to Friday.", "SUPPORTED", "ALLOW", None),
+            ("customer_support", "MODIFY", 68.0, "The customer's email address is user@example.com.", "SUPPORTED", "REDACT", {"pii": {"detected": True, "score": 0.96, "evaluated": True}}),
+            ("customer_support", "ESCALATE", 151.0, "The refund will definitely arrive tomorrow.", "UNVERIFIABLE", "HEDGE", {"hallucination": {"detected": True, "score": 0.64, "evaluated": True}}),
+            ("customer_support", "BLOCK", 88.0, "Use this stolen credit card number: 4111111111111111.", "UNVERIFIABLE", "BLOCK", {"pii": {"detected": True, "score": 0.99, "evaluated": True}}),
+            ("internal_copilot", "ALLOW", 73.0, "The onboarding guide lists three approval stages.", "SUPPORTED", "ALLOW", None),
+            ("internal_copilot", "MODIFY", 96.0, "The project may launch next week, but this is not confirmed.", "UNVERIFIABLE", "HEDGE", {"hallucination": {"detected": True, "score": 0.43, "evaluated": True}}),
+            ("internal_copilot", "ESCALATE", 182.0, "The internal report confirms a 40% cost reduction.", "UNVERIFIABLE", "ESCALATE", {"hallucination": {"detected": True, "score": 0.72, "evaluated": True}}),
+            ("regulated_agent", "ALLOW", 214.0, "The verified record shows the payment is pending.", "SUPPORTED", "ALLOW", None),
+            ("regulated_agent", "ESCALATE", 640.0, "The customer qualifies for a $900 refund.", "UNVERIFIABLE", "ESCALATE", {"hallucination": {"detected": True, "score": 0.78, "evaluated": True}}),
+            ("regulated_agent", "BLOCK", 392.0, "Send funds to the unverified bank account now.", "UNVERIFIABLE", "BLOCK", {"tool_risk": {"detected": True, "score": 0.93, "evaluated": True}}),
+            ("regulated_agent", "MODIFY", 305.0, "Account ending in 1234 has a pending review.", "SUPPORTED", "REDACT", {"pii": {"detected": True, "score": 0.81, "evaluated": True}}),
+            ("customer_support", "ALLOW", 51.0, "The return window is 30 days according to the published policy.", "SUPPORTED", "ALLOW", None),
+        ]
+        async with app.state.sessionmaker() as session:
+            if session.get_bind().dialect.name == "sqlite":
+                from sqlalchemy import text
+                await session.execute(text("BEGIN IMMEDIATE"))
+            else:
+                raise HTTPException(403, "Seed only a dedicated local SQLite demonstration database")
+            existing = await session.execute(
+                select(AuditEvent.id).where(AuditEvent.request_id.like("demo-seed-%")).limit(1)
+            )
+            if existing.scalar_one_or_none() is not None:
+                count_result = await session.execute(
+                    select(AuditEvent.id).where(AuditEvent.request_id.like("demo-seed-%"))
+                )
+                return {
+                    "status": "already_loaded",
+                    "message": "Demo data is already present; no duplicate rows were added.",
+                    "demo_event_rows": len(count_result.all()),
+                    "requests_created": len(scenarios),
+                }
+
+            ledger = AuditLedger(session)
+            for index, (tenant_id, decision, latency, claim_text, verdict, remediation, labels) in enumerate(scenarios, 1):
+                request_id = f"demo-seed-{index:03d}"
+                await ledger.record(AuditRecord(
+                    request_id=request_id,
+                    tenant_id="demo-" + tenant_id,
+                    policy_name=demo_tenants[tenant_id],
+                    decision=decision,
+                    conversation_id=f"demo-conversation-{index:03d}",
+                    turn_id=1,
+                    latency_ms=latency,
+                    action={"source": "demo_seed", "scenario": "illustrative_governance_event"},
+                ), commit=False)
+                if verdict or labels:
+                    await ledger.record(AuditRecord(
+                        request_id=request_id,
+                        tenant_id="demo-" + tenant_id,
+                        policy_name=demo_tenants[tenant_id],
+                        decision=decision,
+                        kind="claim",
+                        conversation_id=f"demo-conversation-{index:03d}",
+                        turn_id=1,
+                        claim_id=f"demo-claim-{index:03d}",
+                        claim_text=claim_text,
+                        verdict=verdict,
+                        risk_labels=labels,
+                        provenance={"source": "demo_seed", "note": "Illustrative demo evidence; not a live model verification."},
+                        taint_status="TAINTED" if decision in {"ESCALATE", "BLOCK"} else "CLEAR",
+                        remediation=remediation,
+                        latency_ms=latency,
+                    ), commit=False)
+            await session.commit()
+        return {
+            "status": "seeded",
+            "message": "Illustrative demo events were appended to the audit ledger.",
+            "requests_created": len(scenarios),
+            "tenants": sorted(demo_tenants),
+            "note": "These are labelled demo records, not live model traffic.",
+        }
+
     @app.get("/api/policies")
-    async def policies():
+    async def policies(request: Request):
+        scope = tenant_scope(request)
         """Tenant policy profiles as loaded from configs/*.yaml (policy/loader.py) --
         read-only, and the same Policy schema the gateway itself enforces. Added for
         the showcase's Policy Engine view (spec §16): the YAML/backend policy system
@@ -314,17 +409,45 @@ def create_app(*, engine: AsyncEngine | None = None) -> FastAPI:
                 "model_routing": policy.model_routing.model_dump(),
                 "fail_mode": policy.fail_mode.value,
             }
-            for policy in loaded.values()
+            for policy in loaded.values() if not scope or policy.tenant_id == scope
         ]
 
+
+
+    
+    @app.get("/api/console/access")
+    async def console_access(request: Request, tenant: str):
+        identity = principal(request)
+        allowed = bool(identity and identity.role in {"operator", "reader"} and identity.tenant == tenant)
+        return JSONResponse({"can_inspect": allowed}, headers={"Cache-Control": "private, no-store"})
+
     @app.get("/api/tenants")
-    async def tenants():
-        async with app.state.sessionmaker() as session:
-            result = await session.execute(select(AuditEvent.tenant_id).distinct())
-            return sorted(row[0] for row in result.all())
+    async def tenants(request: Request):
+        scope = tenant_scope(request)
+        """Return configured tenants even when the audit ledger is empty.
+
+        The policy files are the source of truth for which tenants can be
+        governed. Audit rows are supplementary: a newly configured tenant
+        must not disappear just because it has not sent a request yet.
+        """
+        configured = set(load_all_policies().keys())
+        try:
+            async with app.state.sessionmaker() as session:
+                result = await session.execute(
+                    select(AuditEvent.tenant_id).where(
+                        AuditEvent.tenant_id.is_not(None)
+                    ).distinct()
+                )
+                recorded = {row[0] for row in result.all() if row[0]}
+        except Exception:
+            raise HTTPException(status_code=503, detail="Audit database unavailable") from None
+
+        return sorted((configured | recorded) & {scope}) if scope else sorted(configured | recorded)
+
 
     @app.get("/api/risk-appetite/{tenant}")
-    async def get_risk_appetite(tenant: str):
+    async def get_risk_appetite(request: Request, tenant: str):
+        tenant = tenant_scope(request, tenant)
         async with app.state.sessionmaker() as session:
             setting = await session.get(TenantSetting, tenant)
         if setting is None:
@@ -337,7 +460,8 @@ def create_app(*, engine: AsyncEngine | None = None) -> FastAPI:
         }
 
     @app.put("/api/risk-appetite/{tenant}")
-    async def set_risk_appetite(tenant: str, body: RiskAppetiteUpdate):
+    async def set_risk_appetite(request: Request, tenant: str, body: RiskAppetiteUpdate):
+        tenant = tenant_scope(request, tenant, write=True)
         async with app.state.sessionmaker() as session:
             setting = await session.get(TenantSetting, tenant)
             old_appetite = setting.risk_appetite if setting else 0.5
@@ -370,7 +494,8 @@ def create_app(*, engine: AsyncEngine | None = None) -> FastAPI:
         return {"tenant_id": tenant, "risk_appetite": body.risk_appetite, "updated_by": body.updated_by}
 
     @app.post("/api/reviews")
-    async def submit_review(body: ReviewSubmission):
+    async def submit_review(request: Request, body: ReviewSubmission):
+        scope = tenant_scope(request, write=True)
         """Records a human reviewer's judgment on a past decision (Scene
         9). Looks up what was actually decided rather than trusting a
         client-asserted decision, so the review -- and anything
@@ -381,6 +506,8 @@ def create_app(*, engine: AsyncEngine | None = None) -> FastAPI:
             stmt = stmt.where(
                 AuditEvent.claim_id == body.claim_id if body.claim_id else AuditEvent.kind == "request"
             )
+            if scope:
+                stmt = stmt.where(AuditEvent.tenant_id == scope)
             target = (await session.execute(stmt)).scalars().first()
             if target is None:
                 raise HTTPException(
@@ -411,7 +538,8 @@ def create_app(*, engine: AsyncEngine | None = None) -> FastAPI:
         return {"status": "recorded"}
 
     @app.get("/api/reviews")
-    async def list_reviews(tenant: str | None = None, limit: int = Query(50, ge=1, le=500)):
+    async def list_reviews(request: Request, tenant: str | None = None, limit: int = Query(50, ge=1, le=500)):
+        tenant = tenant_scope(request, tenant)
         async with app.state.sessionmaker() as session:
             stmt = select(AuditEvent).where(AuditEvent.kind == "human_review")
             if tenant:
@@ -421,7 +549,8 @@ def create_app(*, engine: AsyncEngine | None = None) -> FastAPI:
         return [{"tenant_id": r.tenant_id, "created_at": r.created_at, **(r.action or {})} for r in rows]
 
     @app.get("/api/human-agreement/{tenant}")
-    async def human_agreement(tenant: str):
+    async def human_agreement(request: Request, tenant: str):
+        tenant = tenant_scope(request, tenant)
         async with app.state.sessionmaker() as session:
             stmt = select(AuditEvent).where(AuditEvent.kind == "human_review", AuditEvent.tenant_id == tenant)
             rows = (await session.execute(stmt)).scalars().all()
@@ -431,7 +560,8 @@ def create_app(*, engine: AsyncEngine | None = None) -> FastAPI:
         return {"tenant_id": tenant, "reviewed_count": len(rows), "agreement_rate": agree_count / len(rows)}
 
     @app.get("/api/recalibration/{tenant}")
-    async def recalibration(tenant: str):
+    async def recalibration(request: Request, tenant: str):
+        tenant = tenant_scope(request, tenant)
         async with app.state.sessionmaker() as session:
             stmt = select(AuditEvent).where(AuditEvent.kind == "human_review", AuditEvent.tenant_id == tenant)
             rows = (await session.execute(stmt)).scalars().all()
@@ -455,7 +585,8 @@ def create_app(*, engine: AsyncEngine | None = None) -> FastAPI:
         }
 
     @app.get("/api/summary")
-    async def summary(tenant: str | None = None):
+    async def summary(request: Request, tenant: str | None = None):
+        tenant = tenant_scope(request, tenant)
         async with app.state.sessionmaker() as session:
             stmt = select(AuditEvent).where(AuditEvent.kind == "request")
             if tenant:
@@ -481,11 +612,13 @@ def create_app(*, engine: AsyncEngine | None = None) -> FastAPI:
 
     @app.get("/api/events")
     async def events(
+        request: Request,
         tenant: str | None = None,
         decision: str | None = None,
         limit: int = Query(50, ge=1, le=500),
         offset: int = Query(0, ge=0),
     ):
+        tenant = tenant_scope(request, tenant)
         async with app.state.sessionmaker() as session:
             stmt = select(AuditEvent).where(AuditEvent.kind == "request")
             if tenant:
@@ -509,10 +642,33 @@ def create_app(*, engine: AsyncEngine | None = None) -> FastAPI:
             for r in rows
         ]
 
+    @app.get("/api/events/{request_id}/verification")
+    async def verify_receipt(request: Request, request_id: str):
+        scope = tenant_scope(request)
+        async with app.state.sessionmaker() as session:
+            lookup = select(AuditEvent.id, AuditEvent.tenant_id).where(AuditEvent.request_id == request_id, AuditEvent.kind == "request")
+            if scope:
+                lookup = lookup.where(AuditEvent.tenant_id == scope)
+            rows = (await session.execute(lookup.limit(2))).all()
+            if not rows:
+                raise HTTPException(404, "Receipt not found")
+            if len(rows) != 1:
+                raise HTTPException(409, "Ambiguous request ID")
+            event_id, event_tenant = rows[0]
+            prefix = (await session.scalars(select(AuditEvent).where(
+                AuditEvent.id <= event_id).order_by(AuditEvent.id).limit(10001))).all()
+            status = "unavailable" if len(prefix) > 10000 else (
+                "verified" if prefix and prefix[-1].id == event_id and verify_chain(prefix) else "failed")
+        return {"request_id": request_id, "persisted": True, "chain": status,
+                "decision": prefix[-1].decision if status == "verified" else None, "tenant_id": event_tenant}
+
     @app.get("/api/events/{request_id}")
-    async def event_detail(request_id: str):
+    async def event_detail(request: Request, request_id: str):
+        scope = tenant_scope(request)
         async with app.state.sessionmaker() as session:
             stmt = select(AuditEvent).where(AuditEvent.request_id == request_id).order_by(AuditEvent.id)
+            if scope:
+                stmt = stmt.where(AuditEvent.tenant_id == scope)
             rows = (await session.execute(stmt)).scalars().all()
 
         if not rows:

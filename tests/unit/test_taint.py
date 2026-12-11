@@ -38,7 +38,7 @@ async def _seed_tainted_claim(sessionmaker, conversation_id: str, claim_text: st
 async def test_finds_tainted_value_across_currency_formatting(sessionmaker):
     await _seed_tainted_claim(sessionmaker, "conv-1", "Customer is owed ₹48,000.")
     async with sessionmaker() as session:
-        match = await find_taint(session, "conv-1", 48000)
+        match = await find_taint(session, "conv-1", 48000, tenant_id="regulated_agent")
     assert match is not None
     assert match.claim_id == "claim-1"
     assert match.verdict == "UNVERIFIABLE"
@@ -47,33 +47,33 @@ async def test_finds_tainted_value_across_currency_formatting(sessionmaker):
 async def test_no_match_for_untainted_value(sessionmaker):
     await _seed_tainted_claim(sessionmaker, "conv-1", "Customer is owed ₹48,000.")
     async with sessionmaker() as session:
-        match = await find_taint(session, "conv-1", 999)
+        match = await find_taint(session, "conv-1", 999, tenant_id="regulated_agent")
     assert match is None
 
 
 async def test_supported_claims_never_taint(sessionmaker):
     await _seed_tainted_claim(sessionmaker, "conv-1", "Refunds are available within 30 days.", verdict="SUPPORTED")
     async with sessionmaker() as session:
-        match = await find_taint(session, "conv-1", 30)
+        match = await find_taint(session, "conv-1", 30, tenant_id="regulated_agent")
     assert match is None
 
 
 async def test_scoped_to_conversation(sessionmaker):
     await _seed_tainted_claim(sessionmaker, "conv-1", "Customer is owed 48000.")
     async with sessionmaker() as session:
-        match = await find_taint(session, "conv-2", 48000)
+        match = await find_taint(session, "conv-2", 48000, tenant_id="regulated_agent")
     assert match is None
 
 
 async def test_no_conversation_id_never_matches(sessionmaker):
     await _seed_tainted_claim(sessionmaker, "conv-1", "Customer is owed 48000.")
     async with sessionmaker() as session:
-        match = await find_taint(session, None, 48000)
+        match = await find_taint(session, None, 48000, tenant_id="regulated_agent")
     assert match is None
 
 
 async def test_non_numeric_value_returns_none(sessionmaker):
     await _seed_tainted_claim(sessionmaker, "conv-1", "Customer is owed 48000.")
     async with sessionmaker() as session:
-        match = await find_taint(session, "conv-1", "not-a-number")
+        match = await find_taint(session, "conv-1", "not-a-number", tenant_id="regulated_agent")
     assert match is None

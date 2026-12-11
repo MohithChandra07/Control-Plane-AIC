@@ -1,0 +1,87 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "services": {
+    "controlplane-gateway": {
+      "root": ".",
+      "framework": "fastapi",
+      "entrypoint": "gateway/main.py"
+    },
+    "console-api": {
+      "root": ".",
+      "framework": "fastapi",
+      "entrypoint": "console/backend/main.py"
+    },
+    "frontend": {
+      "root": "console/frontend",
+      "framework": "vite",
+      "rewrites": [
+        {
+          "source": "/(.*)",
+          "destination": "/index.html"
+        }
+      ]
+    },
+    "showcase": {
+      "root": "showcase",
+      "framework": "nextjs",
+      "bindings": [
+        {
+          "type": "service",
+          "service": "controlplane-gateway",
+          "format": "url",
+          "env": "GATEWAY_INTERNAL_URL"
+        },
+        {
+          "type": "service",
+          "service": "console-api",
+          "format": "url",
+          "env": "CONSOLE_INTERNAL_URL"
+        }
+      ]
+    }
+  },
+  "rewrites": [
+    {
+      "source": "/api/gateway/(.*)",
+      "destination": {
+        "service": "showcase"
+      }
+    },
+    {
+      "source": "/healthz",
+      "destination": {
+        "service": "controlplane-gateway"
+      }
+    },
+    {
+      "source": "/v1/(.*)",
+      "destination": {
+        "service": "controlplane-gateway"
+      }
+    },
+    {
+      "source": "/api/(.*)",
+      "destination": {
+        "service": "console-api"
+      }
+    },
+    {
+      "source": "/app",
+      "destination": {
+        "service": "frontend"
+      }
+    },
+    {
+      "source": "/app/(.*)",
+      "destination": {
+        "service": "frontend"
+      }
+    },
+    {
+      "source": "/(.*)",
+      "destination": {
+        "service": "showcase"
+      }
+    }
+  ]
+}

@@ -17,6 +17,11 @@ class ProviderError(RuntimeError):
     malformed response). Always surfaced to the caller and audit-logged —
     never swallowed (spec §17, §25)."""
 
+    def __init__(self, message: str, code: str = "provider_error", status: int = 502):
+        super().__init__(message)
+        self.code = code
+        self.status = status
+
 
 class Provider(ABC):
     @abstractmethod

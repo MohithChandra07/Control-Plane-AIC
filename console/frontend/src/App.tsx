@@ -20,6 +20,8 @@ export default function App() {
   const [detail, setDetail] = useState<EventDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [feedbackRefreshKey, setFeedbackRefreshKey] = useState(0);
+  const [seedingDemo, setSeedingDemo] = useState(false);
+  const [demoMessage, setDemoMessage] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
     try {
@@ -49,16 +51,52 @@ export default function App() {
     setOffset(0);
   }, [tenant]);
 
-  async function openDetail(requestId: string) {
+  async function loadDemoData() {
+    setSeedingDemo(true);
+    setDemoMessage(null);
     try {
-      setDetail(await api.eventDetail(requestId));
+      const result = await api.seedDemo();
+      setDemoMessage(result.message + (result.note ? ` ${result.note}` : ""));
+      const nextTenants = await api.tenants();
+      setTenants(nextTenants);
+      await refresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSeedingDemo(false);
     }
   }
 
+  const readSelection = () => new URLSearchParams(window.location.search).get("request");
+  const [selection, setSelection] = useState(readSelection);
+  const [detailRevision, setDetailRevision] = useState(0);
+  const [detailError, setDetailError] = useState("");
+  useEffect(() => {
+    const sync = () => setSelection(readSelection());
+    window.addEventListener("popstate", sync);
+    return () => window.removeEventListener("popstate", sync);
+  }, []);
+  useEffect(() => {
+    let active = true;
+    setDetail(null);
+    setDetailError("");
+    if (selection) api.eventDetail(selection)
+      .then(value => { if (active) setDetail(value); })
+      .catch(() => { if (active) setDetailError("The selected request is unavailable to this console session."); });
+    return () => { active = false; };
+  }, [selection, detailRevision]);
+
+  function openDetail(requestId: string | null) {
+    if (selection === requestId) return;
+    const url = new URL(window.location.href);
+    if (requestId) url.searchParams.set("request", requestId);
+    else url.searchParams.delete("request");
+    window.history.pushState({}, "", url);
+    setSelection(requestId);
+  }
+
   async function refreshOpenDetail() {
-    if (detail) await openDetail(detail.request.request_id);
+    setDetailRevision(k => k + 1);
     setFeedbackRefreshKey((k) => k + 1);
   }
 
@@ -72,7 +110,10 @@ export default function App() {
             <p>Live, tamper-evident audit ledger stream & policy calibration engine</p>
           </div>
         </div>
-        <div style={{ display: "flex", alignItems: "center", gap: 16 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap", justifyContent: "flex-end" }}>
+          <button className="demo-button" onClick={loadDemoData} disabled={seedingDemo}>
+            {seedingDemo ? "Loading demo…" : "▶ Load Demo Data"}
+          </button>
           <span className="status-badge">
             <span className="pulse-dot" /> Audit Ledger Active
           </span>
@@ -92,6 +133,10 @@ export default function App() {
           ⚠️ Could not connect to Audit Ledger API: {error}. Make sure <code>console/backend</code> is running on port 8001.
         </div>
       )}
+
+      {detailError && <div role="alert" className="error-banner">{detailError}</div>}
+
+      {demoMessage && <div className="demo-banner">{demoMessage}</div>}
 
       <SummaryCards summary={summary} />
 
@@ -118,7 +163,7 @@ export default function App() {
         </div>
       </div>
 
-      <EventDetailDrawer detail={detail} onClose={() => setDetail(null)} onReviewSubmitted={refreshOpenDetail} />
+      <EventDetailDrawer detail={detail} onClose={() => openDetail(null)} onReviewSubmitted={refreshOpenDetail} />
     </>
   );
 }

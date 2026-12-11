@@ -22,24 +22,28 @@ Phase 3 scope, on top of Phase 2's response governance:
     ever sees it. Never applied to "user"/"system" messages, which are
     the actual conversation participants, not retrieved content.
 
-Only `choices[0].message` is governed; other choices (n>1) pass through
-ungoverned -- multi-choice is out of scope.
+The endpoint supports one non-streaming completion per request.
 """
 
 from __future__ import annotations
 
+import asyncio
+import re
 import json
 import time
 import uuid
 
 from fastapi import APIRouter, HTTPException, Request
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from detectors.injection import detect_injection, is_untrusted_role, neutralize
+from gateway.access import principal
 from gateway.middleware.cost_breaker import estimate_tokens
+from gateway.providers.synthetic_demo import SyntheticDemoProvider
 from gateway.providers.base import ProviderError
 from ledger.audit import AuditLedger, AuditRecord
-from ledger.models import TenantSetting
+from ledger.models import AuditEvent, RequestReservation, TenantSetting
 from policy.appetite import apply_risk_appetite
 from policy.engine import (
     Decision,
@@ -48,7 +52,7 @@ from policy.engine import (
     decision_rank,
     remediation_to_decision,
 )
-from policy.models import FailMode, Policy, Remediation
+from policy.models import Policy, Remediation
 from policy.tool_gate import ToolCallDecision, gate_tool_call
 
 router = APIRouter()
@@ -139,25 +143,79 @@ async def _effective_policy(sessionmaker, tenant_id: str, policy: Policy) -> Pol
     return apply_risk_appetite(policy, appetite)
 
 
-async def _call_model(provider, payload: dict, model: str | None) -> tuple[dict | None, str | None]:
+async def _call_model(provider, payload, model, request, deadline):
     call_payload = {**payload, "model": model} if model else payload
+    task = asyncio.create_task(provider.chat_completion(call_payload))
     try:
-        return await provider.chat_completion(call_payload), None
+        async with asyncio.timeout_at(deadline):
+            while not task.done():
+                await asyncio.wait({task}, timeout=0.25)
+                if not task.done() and await request.is_disconnected():
+                    return None, ProviderError("Client disconnected.", "client_disconnected", 499)
+            return task.result(), None
+    except TimeoutError:
+        return None, ProviderError("Gateway inference deadline reached.", "gateway_deadline", 504)
     except ProviderError as exc:
-        return None, str(exc)
+        return None, exc
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
 
 @router.post("/v1/chat/completions")
+@router.post("/v1/demo/chat/completions")
 async def chat_completions(request: Request):
-    body = await request.json()
-    if not isinstance(body, dict) or "messages" not in body:
+    request_id = request.headers.get("x-request-id") or str(uuid.uuid4())
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", request_id):
+        raise HTTPException(400, "Invalid request ID")
+    headers = {"X-Request-ID": request_id}
+    try:
+        async with asyncio.timeout(45):
+            return await _complete(request, request_id)
+    except TimeoutError:
+        raise HTTPException(504, "Gateway request deadline reached.", headers=headers) from None
+    except SQLAlchemyError:
+        raise HTTPException(503, "Audit storage unavailable.", headers=headers) from None
+    except HTTPException as exc:
+        exc.headers = {**(exc.headers or {}), **headers}
+        raise
+
+
+async def _complete(request: Request, request_id: str):
+    deadline = asyncio.get_running_loop().time() + 35
+    handler_start = time.perf_counter()
+    # The explicit demo route uses a local deterministic provider, but still
+    # runs through this same governance, remediation, and audit pipeline.
+    demo_mode = request.url.path.rstrip("/") == "/v1/demo/chat/completions"
+    try:
+        body = await request.json()
+    except (ValueError, UnicodeError):
+        raise HTTPException(status_code=400, detail="Invalid JSON") from None
+    if not isinstance(body, dict) or not isinstance(body.get("messages"), list) or not body["messages"]:
         raise HTTPException(status_code=400, detail="request body must include 'messages'")
 
-    request_id = request.headers.get("x-request-id", str(uuid.uuid4()))
+    if body.get("n", 1) != 1 or body.get("stream", False):
+        raise HTTPException(status_code=422, detail="Only one non-streaming completion is supported")
+    identity = principal(request)
     tenant_id = _resolve_tenant(request, body)
+    if identity:
+        if identity.role not in {"gateway", "playground", "operator"}:
+            raise HTTPException(403, "Gateway credential required")
+        requested = request.headers.get("x-controlplane-tenant") or _extension_field(body, "tenant")
+        if requested and requested != identity.tenant:
+            raise HTTPException(403, "Tenant access denied")
+        tenant_id = identity.tenant
+        if demo_mode and not tenant_id.startswith("demo-"):
+            raise HTTPException(403, "Synthetic requests require a demonstration tenant")
+        if identity.role == "playground" and not tenant_id.startswith("demo-"):
+            raise HTTPException(403, "Invalid playground scope")
 
     policies: dict[str, Policy] = request.app.state.policies
-    base_policy = policies.get(tenant_id)
+    policy_key = tenant_id.removeprefix("demo-") if identity and tenant_id.startswith("demo-") else tenant_id
+    base_policy = policies.get(policy_key)
+    if base_policy and tenant_id != policy_key:
+        base_policy = base_policy.model_copy(update={"tenant_id": tenant_id})
     if base_policy is None:
         raise HTTPException(status_code=400, detail=f"unknown tenant '{tenant_id}'")
 
@@ -165,6 +223,18 @@ async def chat_completions(request: Request):
     turn_id = _turn_id(body)
     sessionmaker = request.app.state.sessionmaker
     start = time.perf_counter()
+
+    async with sessionmaker() as session:
+        previous = await session.scalar(select(AuditEvent.id).where(
+            AuditEvent.tenant_id == tenant_id, AuditEvent.request_id == request_id,
+            AuditEvent.kind == "request").limit(1))
+        if previous is not None:
+            raise HTTPException(409, "This request ID has already been used.")
+        session.add(RequestReservation(tenant_id=tenant_id, request_id=request_id))
+        try:
+            await session.commit()
+        except IntegrityError:
+            raise HTTPException(409, "This request ID has already been reserved.") from None
 
     policy = await _effective_policy(sessionmaker, tenant_id, base_policy)
 
@@ -188,7 +258,7 @@ async def chat_completions(request: Request):
         raise HTTPException(status_code=429, detail="rate/cost limit exceeded for this tenant")
 
     upstream_payload = {k: v for k, v in body.items() if k != "controlplane"}
-    provider = request.app.state.provider
+    provider = SyntheticDemoProvider() if demo_mode else request.app.state.provider
     governance_engine: GovernanceEngine = request.app.state.governance_engine
 
     # --- Input-side control (Scene 4): neutralize injection attempts in
@@ -201,12 +271,27 @@ async def chat_completions(request: Request):
 
     # --- Cheap-model reroute, validated by the governance engine (Scene 6). ---
     requested_model = upstream_payload.get("model")
+    routing_supported = bool(getattr(provider, "supports_model_routing", True))
     model_used = requested_model
     rerouted = False
 
-    first_model = policy.model_routing.cheap_model if policy.model_routing.enabled else requested_model
-    upstream_response, error = await _call_model(provider, upstream_payload, first_model)
-    model_used = first_model
+    # A provider may not support changing models per request. In that case,
+    # do not claim that policy model selection changed the upstream model.
+    first_model = (
+        policy.model_routing.cheap_model
+        if policy.model_routing.enabled and routing_supported
+        else requested_model
+    )
+    provider_start = time.perf_counter()
+    upstream_response, error = await _call_model(provider, upstream_payload, first_model, request, deadline)
+    provider_seconds = time.perf_counter() - provider_start
+    if error is None and (not isinstance(upstream_response, dict) or _message(upstream_response) is None):
+        error = ProviderError("Provider returned an invalid completion")
+    if error is None and isinstance(upstream_response, dict):
+        model_used = upstream_response.get("model") or first_model
+    else:
+        model_used = first_model
+    calls = [upstream_response]
     governance: GovernanceResult | None = None
     if error is None:
         content = _message_content(upstream_response)
@@ -216,27 +301,33 @@ async def chat_completions(request: Request):
     if (
         error is None
         and policy.model_routing.enabled
+        and routing_supported
+        and first_model != policy.model_routing.escalation_model
         and governance is not None
         and governance.decision in (Decision.ESCALATE, Decision.BLOCK)
     ):
+        provider_start = time.perf_counter()
         escalated_response, escalated_error = await _call_model(
-            provider, upstream_payload, policy.model_routing.escalation_model
+            provider, upstream_payload, policy.model_routing.escalation_model, request, deadline
         )
-        if escalated_error is None:
+        provider_seconds += time.perf_counter() - provider_start
+        calls.append(escalated_response)
+        if escalated_error is None and isinstance(escalated_response, dict) and _message(escalated_response) is not None:
             content = _message_content(escalated_response)
             escalated_governance = (
                 governance_engine.evaluate(content, policy, turn_id=turn_id) if content is not None else None
             )
             upstream_response = escalated_response
             governance = escalated_governance
-            model_used = policy.model_routing.escalation_model
-            rerouted = True
+            model_used = escalated_response.get("model") or policy.model_routing.escalation_model
+            rerouted = first_model != policy.model_routing.escalation_model
         # If the escalation call itself fails, we keep the cheap model's
         # (already flagged/remediated) response rather than losing the
         # turn entirely -- the flagged decision still applies below.
 
     if error is None:
         assert upstream_response is not None
+        upstream_response["choices"] = upstream_response.get("choices", [])[:1]
         message = _message(upstream_response)
         if message is not None and governance is not None:
             message["content"] = governance.final_text
@@ -272,9 +363,7 @@ async def chat_completions(request: Request):
                     if decision_rank(bucket) > decision_rank(decision_value):
                         decision_value = bucket
 
-                    drop = tool_decision.decision == Remediation.BLOCK or (
-                        tool_decision.decision == Remediation.ESCALATE and policy.fail_mode == FailMode.CLOSED
-                    )
+                    drop = tool_decision.decision in {Remediation.BLOCK, Remediation.ESCALATE} or decision_value == Decision.BLOCK
                     if not drop:
                         kept_calls.append(call)
 
@@ -290,14 +379,49 @@ async def chat_completions(request: Request):
     latency_ms = (time.perf_counter() - start) * 1000
     decision = "ERROR" if error is not None else decision_value.value
 
-    request_action: dict = {}
-    if policy.model_routing.enabled:
-        request_action["model_used"] = model_used
-        request_action["rerouted"] = rerouted
+    provider_name = (
+        "synthetic" if demo_mode
+        else str(getattr(provider, "provider_name", type(provider).__name__))
+    )
+    provider_metadata = (
+        upstream_response.get("provider_metadata", {})
+        if isinstance(upstream_response, dict) else {}
+    )
+    request_action: dict = {"demo_mode": True, "provider": "synthetic"} if demo_mode else {
+        "provider": provider_name,
+        "model_used": model_used,
+        "routing_supported": routing_supported,
+        "rerouted": rerouted,
+    }
+    reported = [call.get("usage") if isinstance(call, dict) else None for call in calls]
+    usage = {}
+    for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+        values = [item.get(key) if isinstance(item, dict) else None for item in reported]
+        usage[key] = sum(values) if all(type(value) is int and value >= 0 for value in values) else None
+    if error:
+        request_action["error_code"] = error.code
+        request_action["http_status"] = error.status
+    if all(isinstance(usage[key], int) for key in ("prompt_tokens", "completion_tokens", "total_tokens")):
+        remainder = usage["total_tokens"] - usage["prompt_tokens"] - usage["completion_tokens"]
+        if remainder > 0:
+            usage["unattributed_provider_tokens"] = remainder
+    for field, detail in (("prompt_tokens_details", "cached_tokens"), ("completion_tokens_details", "reasoning_tokens")):
+        parts = [item.get(field) if isinstance(item, dict) else None for item in reported]
+        values = [part.get(detail) if isinstance(part, dict) else None for part in parts]
+        if all(type(value) is int and value >= 0 for value in values):
+            usage[field] = {detail: sum(values)}
+    request_action["provider_ms"] = round(provider_seconds * 1000, 2)
+    request_action["provider_calls"] = len(calls)
+    request_action["usage"] = usage
+    request_action["source"] = "synthetic" if demo_mode else "playground" if tenant_id.startswith("demo-") else "gateway"
     if injection_detections:
         request_action["injection_detected"] = True
         request_action["injection_matches"] = injection_detections
 
+    if demo_mode:
+        model_used = "controlplane-synthetic-demo"
+
+    audit_start = time.perf_counter()
     async with sessionmaker() as session:
         ledger = AuditLedger(session)
         await ledger.record(
@@ -309,9 +433,9 @@ async def chat_completions(request: Request):
                 conversation_id=conversation_id,
                 turn_id=turn_id,
                 latency_ms=latency_ms,
-                error=error,
+                error=str(error) if error else None,
                 action=request_action or None,
-            )
+            ), commit=False
         )
         if governance is not None:
             for claim in governance.claims:
@@ -325,13 +449,13 @@ async def chat_completions(request: Request):
                         conversation_id=conversation_id,
                         turn_id=turn_id,
                         claim_id=claim.claim_id,
-                        claim_text=claim.text,
+                        claim_text=None if claim.remediation in {Remediation.REMOVE, Remediation.BLOCK, Remediation.REDACT} else claim.text,
                         verdict=claim.verdict.value if claim.verdict else None,
                         risk_labels=claim.risk.model_dump(),
                         provenance=claim.provenance.model_dump() if claim.provenance else None,
                         taint_status=claim.taint_status,
                         remediation=claim.remediation.value if claim.remediation else None,
-                    )
+                    ), commit=False
                 )
         for tool_decision in tool_decisions:
             await ledger.record(
@@ -351,27 +475,39 @@ async def chat_completions(request: Request):
                             arg: match.claim_id for arg, match in tool_decision.tainted_args.items()
                         },
                     },
-                )
+                ), commit=False
             )
 
+        await session.commit()
+
     if error is not None:
-        raise HTTPException(status_code=502, detail=f"upstream provider error: {error}")
+        raise HTTPException(error.status, str(error), headers={"X-ControlPlane-Error": error.code})
 
     assert upstream_response is not None
+    upstream_response["usage"] = usage
     upstream_response["controlplane"] = {
         "request_id": request_id,
         "tenant_id": tenant_id,
         "decision": decision,
         "latency_ms": round(latency_ms, 2),
+        "provider_ms": request_action["provider_ms"],
+        "provider_calls": len(calls),
+        "audit_ms": round((time.perf_counter() - audit_start) * 1000, 2),
+        "handler_ms": round((time.perf_counter() - handler_start) * 1000, 2),
         "tier": governance.tier if governance else 0,
         "turn_id": turn_id,
         "model_used": model_used,
         "rerouted": rerouted,
+        "routing_supported": routing_supported,
+        "demo_mode": demo_mode,
+        "provider": provider_name,
+        "provider_metadata": provider_metadata,
+        "injection_scan": "executed" if any(isinstance(m, dict) and is_untrusted_role(m.get("role")) and isinstance(m.get("content"), str) for m in upstream_payload.get("messages", [])) else "skipped",
         "injection_detections": injection_detections,
         "claims": [
             {
                 "claim_id": c.claim_id,
-                "text": c.text,
+                "text": None if c.remediation in {Remediation.REMOVE, Remediation.BLOCK, Remediation.REDACT} else c.text,
                 "verdict": c.verdict.value if c.verdict else None,
                 "risk_labels": c.risk.active_labels(),
                 "risk": c.risk.model_dump(),
