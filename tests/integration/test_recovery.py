@@ -36,7 +36,15 @@ def test_authenticated_roundtrip_and_receipt(tmp_path, monkeypatch):
         assert result.status_code == 200
         receipt = result.json()["controlplane"]["request_id"]
         assert result.json()["usage"] == usage
+        metadata = result.json()["controlplane"]
+        assert metadata["injection_scan"] == "skipped"
+        assert metadata["provider_calls"] == 1
+        assert metadata["handler_ms"] >= metadata["audit_ms"] >= 0
+        assert metadata["handler_ms"] >= metadata["provider_ms"] >= 0
     with _console_client(path) as console:
+        access = f"/api/console/access?tenant={tenant}"
+        for token, allowed in [("play", False), ("reader", True), ("second", False)]:
+            assert console.get(access, headers={"Authorization": f"Bearer {token}"}).json() == {"can_inspect": allowed}
         assert console.get("/api/events").status_code == 401
         assert console.get("/api/events", headers=play).status_code == 403
         assert console.get("/api/events", headers={"Authorization": "Bearer second"}).json() == []

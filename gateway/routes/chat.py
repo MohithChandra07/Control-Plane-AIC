@@ -151,6 +151,7 @@ async def _call_model(provider, payload: dict, model: str | None) -> tuple[dict 
 @router.post("/v1/chat/completions")
 @router.post("/v1/demo/chat/completions")
 async def chat_completions(request: Request):
+    handler_start = time.perf_counter()
     # The explicit demo route uses a local deterministic provider, but still
     # runs through this same governance, remediation, and audit pipeline.
     demo_mode = request.url.path.rstrip("/") == "/v1/demo/chat/completions"
@@ -237,7 +238,9 @@ async def chat_completions(request: Request):
         if policy.model_routing.enabled and routing_supported
         else requested_model
     )
+    provider_start = time.perf_counter()
     upstream_response, error = await _call_model(provider, upstream_payload, first_model)
+    provider_seconds = time.perf_counter() - provider_start
     if error is None and (not isinstance(upstream_response, dict) or _message(upstream_response) is None):
         error = "Provider returned an invalid completion"
     if error is None and isinstance(upstream_response, dict):
@@ -259,9 +262,11 @@ async def chat_completions(request: Request):
         and governance is not None
         and governance.decision in (Decision.ESCALATE, Decision.BLOCK)
     ):
+        provider_start = time.perf_counter()
         escalated_response, escalated_error = await _call_model(
             provider, upstream_payload, policy.model_routing.escalation_model
         )
+        provider_seconds += time.perf_counter() - provider_start
         calls.append(escalated_response)
         if escalated_error is None and isinstance(escalated_response, dict) and _message(escalated_response) is not None:
             content = _message_content(escalated_response)
@@ -349,6 +354,8 @@ async def chat_completions(request: Request):
     for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
         values = [item.get(key) if isinstance(item, dict) else None for item in reported]
         usage[key] = sum(values) if all(type(value) is int and value >= 0 for value in values) else None
+    request_action["provider_ms"] = round(provider_seconds * 1000, 2)
+    request_action["provider_calls"] = len(calls)
     request_action["usage"] = usage
     request_action["source"] = "synthetic" if demo_mode else "playground" if tenant_id.startswith("demo-") else "gateway"
     if injection_detections:
@@ -358,6 +365,7 @@ async def chat_completions(request: Request):
     if demo_mode:
         model_used = "controlplane-synthetic-demo"
 
+    audit_start = time.perf_counter()
     async with sessionmaker() as session:
         ledger = AuditLedger(session)
         await ledger.record(
@@ -426,6 +434,10 @@ async def chat_completions(request: Request):
         "tenant_id": tenant_id,
         "decision": decision,
         "latency_ms": round(latency_ms, 2),
+        "provider_ms": request_action["provider_ms"],
+        "provider_calls": len(calls),
+        "audit_ms": round((time.perf_counter() - audit_start) * 1000, 2),
+        "handler_ms": round((time.perf_counter() - handler_start) * 1000, 2),
         "tier": governance.tier if governance else 0,
         "turn_id": turn_id,
         "model_used": model_used,
@@ -434,6 +446,7 @@ async def chat_completions(request: Request):
         "demo_mode": demo_mode,
         "provider": provider_name,
         "provider_metadata": provider_metadata,
+        "injection_scan": "executed" if any(isinstance(m, dict) and is_untrusted_role(m.get("role")) and isinstance(m.get("content"), str) for m in upstream_payload.get("messages", [])) else "skipped",
         "injection_detections": injection_detections,
         "claims": [
             {

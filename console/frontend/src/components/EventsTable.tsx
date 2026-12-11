@@ -71,7 +71,7 @@ export function EventsTable({
                   {e.latency_ms !== null ? `${e.latency_ms.toFixed(1)} ms` : "—"}
                 </td>
                 <td className="mono" title={e.request_id} style={{ color: "var(--primary)" }}>
-                  {e.request_id.slice(0, 16)}…
+                  <button onClick={event => { event.stopPropagation(); onSelect(e.request_id); }} aria-label={`Inspect request ${e.request_id}`}>{e.request_id.slice(0, 16)}…</button>
                 </td>
               </tr>
             ))}

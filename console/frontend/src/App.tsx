@@ -67,16 +67,36 @@ export default function App() {
     }
   }
 
-  async function openDetail(requestId: string) {
-    try {
-      setDetail(await api.eventDetail(requestId));
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    }
+  const readSelection = () => new URLSearchParams(window.location.search).get("request");
+  const [selection, setSelection] = useState(readSelection);
+  const [detailRevision, setDetailRevision] = useState(0);
+  const [detailError, setDetailError] = useState("");
+  useEffect(() => {
+    const sync = () => setSelection(readSelection());
+    window.addEventListener("popstate", sync);
+    return () => window.removeEventListener("popstate", sync);
+  }, []);
+  useEffect(() => {
+    let active = true;
+    setDetail(null);
+    setDetailError("");
+    if (selection) api.eventDetail(selection)
+      .then(value => { if (active) setDetail(value); })
+      .catch(() => { if (active) setDetailError("The selected request is unavailable to this console session."); });
+    return () => { active = false; };
+  }, [selection, detailRevision]);
+
+  function openDetail(requestId: string | null) {
+    if (selection === requestId) return;
+    const url = new URL(window.location.href);
+    if (requestId) url.searchParams.set("request", requestId);
+    else url.searchParams.delete("request");
+    window.history.pushState({}, "", url);
+    setSelection(requestId);
   }
 
   async function refreshOpenDetail() {
-    if (detail) await openDetail(detail.request.request_id);
+    setDetailRevision(k => k + 1);
     setFeedbackRefreshKey((k) => k + 1);
   }
 
@@ -114,6 +134,8 @@ export default function App() {
         </div>
       )}
 
+      {detailError && <div role="alert" className="error-banner">{detailError}</div>}
+
       {demoMessage && <div className="demo-banner">{demoMessage}</div>}
 
       <SummaryCards summary={summary} />
@@ -141,7 +163,7 @@ export default function App() {
         </div>
       </div>
 
-      <EventDetailDrawer detail={detail} onClose={() => setDetail(null)} onReviewSubmitted={refreshOpenDetail} />
+      <EventDetailDrawer detail={detail} onClose={() => openDetail(null)} onReviewSubmitted={refreshOpenDetail} />
     </>
   );
 }

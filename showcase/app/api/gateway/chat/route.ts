@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 
+import { issueReceipt, receiptCookie, receiptLifetime, receiptPath } from "@/lib/receipt-access";
+
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
@@ -53,18 +55,40 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ detail: "Request must include a messages array." }, { status: 400 });
   }
 
+  const input = body as {messages: unknown[]; source?: {type?: string; content?: string}};
+  const messages = [];
+  for (const message of input.messages) {
+    if (!message || typeof message !== "object" || !("role" in message) || message.role !== "user" ||
+        !("content" in message) || typeof message.content !== "string" || !message.content.trim()) {
+      return NextResponse.json({detail: "Enter a user message with text content."}, {status: 400});
+    }
+    messages.push({role: "user", content: message.content});
+  }
+  if (!messages.length) return NextResponse.json({detail: "A user message is required."}, {status: 400});
+  if (input.source !== undefined) {
+    const source = input.source;
+    if (!source || !["document", "tool"].includes(source.type ?? "") || typeof source.content !== "string" || !source.content.trim()) {
+      return NextResponse.json({detail: "Invalid source content."}, {status: 400});
+    }
+    const callId = crypto.randomUUID();
+    messages.push({role: "assistant", content: null, tool_calls: [{id: callId, type: "function",
+      function: {name: source.type === "document" ? "retrieve_document" : "read_tool_output", arguments: "{}"}}]});
+    messages.push({role: "tool", tool_call_id: callId, content: source.content});
+  }
+
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 125_000);
   try {
+    const requestId = crypto.randomUUID();
     const upstream = await fetch(`${baseUrl}/v1/chat/completions`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         "X-ControlPlane-Tenant": token ? `demo-${tenant}` : tenant,
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        "X-Request-ID": crypto.randomUUID(),
+        "X-Request-ID": requestId,
       },
-      body: JSON.stringify(body),
+      body: JSON.stringify({messages, stream: false}),
       redirect: "error",
       cache: "no-store",
       signal: controller.signal,
@@ -78,10 +102,18 @@ export async function POST(request: NextRequest) {
         ? "The configured gateway deployment has been removed."
         : "Gateway returned a non-JSON response." }, { status: 502 });
     }
-    return NextResponse.json(parsed, {
+    const response = NextResponse.json(parsed, {
       status: upstream.status,
       headers: { "Cache-Control": "no-store" },
     });
+    const key = token || (!hosted && process.env.RECEIPT_SIGNING_KEY);
+    const metadata = (parsed as {controlplane?: {request_id?: string}} | null)?.controlplane;
+    if (key && upstream.ok && metadata?.request_id === requestId) {
+      response.cookies.set(receiptCookie, issueReceipt(key, tenant, requestId), {
+        path: receiptPath(requestId), maxAge: receiptLifetime, httpOnly: true, sameSite: "strict", secure: hosted,
+      });
+    }
+    return response;
   } catch (error) {
     const isTimeout = error instanceof Error && error.name === "AbortError";
     return NextResponse.json(

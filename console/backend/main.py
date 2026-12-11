@@ -43,7 +43,9 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from bench.metrics.metrics import percentile
-from gateway.access import hosted, tenant_scope
+from fastapi.responses import JSONResponse
+
+from gateway.access import hosted, principal, tenant_scope
 from ledger.audit import AuditLedger, AuditRecord, verify_chain
 from ledger.db import get_engine, get_sessionmaker
 from ledger.models import AuditEvent, TenantSetting
@@ -413,6 +415,12 @@ def create_app(*, engine: AsyncEngine | None = None) -> FastAPI:
 
 
     
+    @app.get("/api/console/access")
+    async def console_access(request: Request, tenant: str):
+        identity = principal(request)
+        allowed = bool(identity and identity.role in {"operator", "reader"} and identity.tenant == tenant)
+        return JSONResponse({"can_inspect": allowed}, headers={"Cache-Control": "private, no-store"})
+
     @app.get("/api/tenants")
     async def tenants(request: Request):
         scope = tenant_scope(request)
@@ -638,20 +646,21 @@ def create_app(*, engine: AsyncEngine | None = None) -> FastAPI:
     async def verify_receipt(request: Request, request_id: str):
         scope = tenant_scope(request)
         async with app.state.sessionmaker() as session:
-            lookup = select(AuditEvent.id).where(AuditEvent.request_id == request_id, AuditEvent.kind == "request")
+            lookup = select(AuditEvent.id, AuditEvent.tenant_id).where(AuditEvent.request_id == request_id, AuditEvent.kind == "request")
             if scope:
                 lookup = lookup.where(AuditEvent.tenant_id == scope)
-            ids = (await session.scalars(lookup.limit(2))).all()
-            if not ids:
+            rows = (await session.execute(lookup.limit(2))).all()
+            if not rows:
                 raise HTTPException(404, "Receipt not found")
-            if len(ids) != 1:
+            if len(rows) != 1:
                 raise HTTPException(409, "Ambiguous request ID")
+            event_id, event_tenant = rows[0]
             prefix = (await session.scalars(select(AuditEvent).where(
-                AuditEvent.id <= ids[0]).order_by(AuditEvent.id).limit(10001))).all()
+                AuditEvent.id <= event_id).order_by(AuditEvent.id).limit(10001))).all()
             status = "unavailable" if len(prefix) > 10000 else (
-                "verified" if prefix and prefix[-1].id == ids[0] and verify_chain(prefix) else "failed")
+                "verified" if prefix and prefix[-1].id == event_id and verify_chain(prefix) else "failed")
         return {"request_id": request_id, "persisted": True, "chain": status,
-                "decision": prefix[-1].decision if status == "verified" else None, "tenant_id": scope}
+                "decision": prefix[-1].decision if status == "verified" else None, "tenant_id": event_tenant}
 
     @app.get("/api/events/{request_id}")
     async def event_detail(request: Request, request_id: str):
