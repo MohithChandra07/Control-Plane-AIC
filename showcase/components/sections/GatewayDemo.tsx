@@ -296,6 +296,7 @@ export function GatewayDemo() {
                     <AlertCircle size={15} className="text-amber-300" aria-hidden />
                   )}
                   <p className="font-mono text-[10px] uppercase tracking-[0.18em] text-white/45">Request and audit metadata</p>
+                  <a href={`/console/receipt/${metadata.request_id}?policy=${tenantId}`}>View this request in the console</a>
                 </div>
                 <dl className="mt-4 grid gap-4 sm:grid-cols-2">
                   <div><dt className="text-[10px] uppercase tracking-[0.14em] text-white/35">Request ID</dt><dd className="mt-1 break-all font-mono text-xs text-white/75">{metadata.request_id}</dd></div>

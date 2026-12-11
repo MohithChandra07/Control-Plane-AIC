@@ -650,7 +650,8 @@ def create_app(*, engine: AsyncEngine | None = None) -> FastAPI:
                 AuditEvent.id <= ids[0]).order_by(AuditEvent.id).limit(10001))).all()
             status = "unavailable" if len(prefix) > 10000 else (
                 "verified" if prefix and prefix[-1].id == ids[0] and verify_chain(prefix) else "failed")
-        return {"request_id": request_id, "persisted": True, "chain": status}
+        return {"request_id": request_id, "persisted": True, "chain": status,
+                "decision": prefix[-1].decision if status == "verified" else None, "tenant_id": scope}
 
     @app.get("/api/events/{request_id}")
     async def event_detail(request: Request, request_id: str):

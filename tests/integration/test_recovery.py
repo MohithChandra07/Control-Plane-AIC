@@ -44,4 +44,4 @@ def test_authenticated_roundtrip_and_receipt(tmp_path, monkeypatch):
         assert detail["request"]["tenant_id"] == tenant
         assert detail["request"]["action"]["usage"] == usage
         assert console.get(f"/api/events/{receipt}/verification", headers=play).json() == {
-            "request_id": receipt, "persisted": True, "chain": "verified"}
+            "request_id": receipt, "persisted": True, "chain": "verified", "decision": "ALLOW", "tenant_id": tenant}

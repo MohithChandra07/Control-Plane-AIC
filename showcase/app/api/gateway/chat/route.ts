@@ -7,7 +7,7 @@ const ALLOWED_TENANTS = new Set(["customer_support", "internal_copilot", "regula
 const MAX_BODY_BYTES = 32_000;
 
 function gatewayUrl(): string | null {
-  const configured = process.env.CONTROLPLANE_GATEWAY_URL?.trim();
+  const configured = (process.env.GATEWAY_INTERNAL_URL || process.env.CONTROLPLANE_GATEWAY_URL)?.trim();
   if (!configured) return null;
   try {
     const url = new URL(configured);
