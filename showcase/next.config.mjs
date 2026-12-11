@@ -16,7 +16,7 @@ export default {
   reactStrictMode: true,
   transpilePackages: ["three"],
   async rewrites() {
-    return { afterFiles: [
+    return { fallback: [
       { source: "/app/:path*", destination: process.env.CONSOLE_FRONTEND_URL
         ? origin(process.env.CONSOLE_FRONTEND_URL) + "/app/:path*" : "/console" },
       { source: "/api/:path*", destination: origin(consoleOrigin) + "/api/:path*" },
