@@ -36,6 +36,15 @@ def _build_provider_from_env() -> Provider:
     )
     api_key = os.environ.get("UPSTREAM_API_KEY", "")
 
+    if provider_type == "vercel_ai_gateway":
+        model = os.environ.get("UPSTREAM_DEFAULT_MODEL", "").strip()
+        if not model:
+            raise ValueError("UPSTREAM_DEFAULT_MODEL is required for Vercel AI Gateway")
+        return OpenAICompatibleProvider(
+            base_url="https://ai-gateway.vercel.sh/v1", fixed_model=model,
+            api_key=os.environ.get("VERCEL_OIDC_TOKEN", ""), provider_name="vercel_ai_gateway",
+        )
+
     if provider_type == "antigravity":
         return AntigravityProvider(
             api_key=api_key,
@@ -47,7 +56,7 @@ def _build_provider_from_env() -> Provider:
                 os.environ.get("ANTIGRAVITY_MAX_TOTAL_TOKENS", "12000")
             ),
             timeout_s=float(
-                os.environ.get("ANTIGRAVITY_TIMEOUT_SECONDS", "120")
+                os.environ.get("ANTIGRAVITY_TIMEOUT_SECONDS", "25")
             ),
         )
 
@@ -57,10 +66,11 @@ def _build_provider_from_env() -> Provider:
                 "UPSTREAM_BASE_URL", "https://api.openai.com/v1"
             ),
             api_key=api_key,
+            fixed_model=os.environ.get("UPSTREAM_DEFAULT_MODEL") or None,
         )
 
     raise ValueError(
-        "UPSTREAM_PROVIDER must be 'antigravity' or 'openai_compatible'."
+        "UPSTREAM_PROVIDER must be 'antigravity' or 'openai_compatible' or 'vercel_ai_gateway'."
     )
 
 

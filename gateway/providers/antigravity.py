@@ -6,7 +6,7 @@ import time
 import uuid
 from typing import Any
 
-import httpx
+from gateway.providers.transport import post_completion
 
 from gateway.providers.base import Provider, ProviderError
 
@@ -25,7 +25,7 @@ class AntigravityProvider(Provider):
         agent: str = "antigravity-preview-09-2026",
         model: str | None = None,
         max_total_tokens: int = 12000,
-        timeout_s: float = 120.0,
+        timeout_s: float = 25.0,
     ) -> None:
         self._api_key = api_key.strip()
         self._agent = agent.strip()
@@ -50,40 +50,12 @@ class AntigravityProvider(Provider):
                 "Antigravity requires a non-empty messages list."
             )
 
-        # Convert supported chat messages into a plain-text transcript.
-        transcript: list[str] = []
-
-        for message in messages:
-            if not isinstance(message, dict):
-                continue
-
-            role = str(message.get("role", "user")).strip().upper()
-            content = message.get("content", "")
-
-            if isinstance(content, str):
-                transcript.append(f"{role}: {content}")
-
-            elif isinstance(content, list):
-                parts = [
-                    item["text"]
-                    for item in content
-                    if isinstance(item, dict)
-                    and isinstance(item.get("text"), str)
-                ]
-                if parts:
-                    transcript.append(f"{role}: {' '.join(parts)}")
-
-        if not transcript:
-            raise ProviderError(
-                "Antigravity received no supported text content."
-            )
-
-        user_input = (
-            "Respond to the conversation below as a text assistant. "
-            "Do not execute code, access files, browse the web, or call tools. "
-            "Provide the answer directly.\n\n"
-            + "\n\n".join(transcript)
-        )
+        if (len(messages) != 1 or not isinstance(messages[0], dict)
+                or messages[0].get("role") != "user" or not isinstance(messages[0].get("content"), str)
+                or payload.get("tools") or payload.get("response_format") or payload.get("tool_choice")):
+            raise ProviderError("Experimental agent supports one plain-text user message.",
+                                "unsupported_provider_input", 422)
+        user_input = messages[0]["content"]
 
         agent_config: dict[str, Any] = {
             "type": "antigravity",
@@ -105,37 +77,7 @@ class AntigravityProvider(Provider):
             "x-goog-api-key": self._api_key,
         }
 
-        try:
-            async with httpx.AsyncClient(
-                timeout=self._timeout_s
-            ) as client:
-                response = await client.post(
-                    self._url,
-                    json=request_body,
-                    headers=headers,
-                )
-                response.raise_for_status()
-
-        except httpx.HTTPStatusError as exc:
-            status_code = exc.response.status_code
-
-            # Do not log the response body, API key, or prompt.
-            logger.warning(
-                "Antigravity returned HTTP %s.",
-                status_code,
-            )
-            raise ProviderError(
-                f"Antigravity returned HTTP {status_code}."
-            ) from exc
-
-        except httpx.HTTPError as exc:
-            logger.warning(
-                "Antigravity transport failure: %s.",
-                type(exc).__name__,
-            )
-            raise ProviderError(
-                f"Antigravity request failed: {type(exc).__name__}."
-            ) from exc
+        response = await post_completion(self._url, headers, request_body, self._timeout_s)
 
         try:
             result = response.json()
@@ -152,19 +94,7 @@ class AntigravityProvider(Provider):
         status = result.get("status")
 
         if status != "completed":
-            # Log only bounded diagnostic metadata, not prompt contents.
-            logger.warning(
-                "Antigravity interaction incomplete: status=%r, "
-                "usage=%r, error_present=%s",
-                status,
-                result.get("usage"),
-                bool(result.get("error")),
-            )
-
-            raise ProviderError(
-                f"Antigravity interaction did not complete "
-                f"(status={status!r}). Check gateway logs for diagnostics."
-            )
+            raise ProviderError("Provider interaction did not complete.", "provider_incomplete")
 
         # Extract text only from model-output steps.
         output_parts: list[str] = []

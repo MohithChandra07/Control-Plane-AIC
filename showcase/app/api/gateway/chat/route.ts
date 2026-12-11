@@ -76,10 +76,11 @@ export async function POST(request: NextRequest) {
     messages.push({role: "tool", tool_call_id: callId, content: source.content});
   }
 
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 125_000);
+  const requestId = crypto.randomUUID();
+  const deadline = AbortSignal.timeout(50_000);
+  const signal = AbortSignal.any([request.signal, deadline]);
+  const responseHeaders = {"Cache-Control": "no-store", "X-Request-ID": requestId};
   try {
-    const requestId = crypto.randomUUID();
     const upstream = await fetch(`${baseUrl}/v1/chat/completions`, {
       method: "POST",
       headers: {
@@ -91,20 +92,26 @@ export async function POST(request: NextRequest) {
       body: JSON.stringify({messages, stream: false}),
       redirect: "error",
       cache: "no-store",
-      signal: controller.signal,
+      signal,
     });
     const responseText = await upstream.text();
     let parsed: unknown;
     try {
       parsed = JSON.parse(responseText);
     } catch {
-      return NextResponse.json({ detail: upstream.status === 410
+      return NextResponse.json({request_id: requestId, code: "gateway_infrastructure", detail: upstream.status === 410
         ? "The configured gateway deployment has been removed."
-        : "Gateway returned a non-JSON response." }, { status: 502 });
+        : "Gateway returned a non-JSON response." }, { status: upstream.status === 504 ? 504 : 502, headers: responseHeaders });
+    }
+    if (!upstream.ok) {
+      return NextResponse.json({
+        request_id: requestId, code: upstream.headers.get("X-ControlPlane-Error") || "gateway_error",
+        detail: (parsed as {detail?: string} | null)?.detail || "Gateway request failed.",
+      }, {status: upstream.status, headers: responseHeaders});
     }
     const response = NextResponse.json(parsed, {
       status: upstream.status,
-      headers: { "Cache-Control": "no-store" },
+      headers: responseHeaders,
     });
     const key = token || (!hosted && process.env.RECEIPT_SIGNING_KEY);
     const metadata = (parsed as {controlplane?: {request_id?: string}} | null)?.controlplane;
@@ -114,13 +121,11 @@ export async function POST(request: NextRequest) {
       });
     }
     return response;
-  } catch (error) {
-    const isTimeout = error instanceof Error && error.name === "AbortError";
-    return NextResponse.json(
-      { detail: isTimeout ? "The gateway request timed out." : "Could not connect to the configured ControlPlane gateway." },
-      { status: isTimeout ? 504 : 502 },
-    );
-  } finally {
-    clearTimeout(timeout);
+  } catch {
+    return NextResponse.json({
+      request_id: requestId,
+      code: deadline.aborted ? "proxy_deadline" : "gateway_transport",
+      detail: deadline.aborted ? "The playground deadline expired." : "Gateway connection interrupted.",
+    }, {status: deadline.aborted ? 504 : 502, headers: responseHeaders});
   }
 }

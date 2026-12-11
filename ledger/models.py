@@ -22,6 +22,13 @@ class Base(DeclarativeBase):
     pass
 
 
+class RequestReservation(Base):
+    """A committed reservation prevents a repeated ID from billing twice."""
+    __tablename__ = "request_reservations"
+    tenant_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    request_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+
+
 class AuditEvent(Base):
     __tablename__ = "audit_events"
 

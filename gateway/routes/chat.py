@@ -27,12 +27,15 @@ The endpoint supports one non-streaming completion per request.
 
 from __future__ import annotations
 
+import asyncio
+import re
 import json
 import time
 import uuid
 
 from fastapi import APIRouter, HTTPException, Request
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from detectors.injection import detect_injection, is_untrusted_role, neutralize
 from gateway.access import principal
@@ -40,7 +43,7 @@ from gateway.middleware.cost_breaker import estimate_tokens
 from gateway.providers.synthetic_demo import SyntheticDemoProvider
 from gateway.providers.base import ProviderError
 from ledger.audit import AuditLedger, AuditRecord
-from ledger.models import TenantSetting
+from ledger.models import AuditEvent, RequestReservation, TenantSetting
 from policy.appetite import apply_risk_appetite
 from policy.engine import (
     Decision,
@@ -140,17 +143,47 @@ async def _effective_policy(sessionmaker, tenant_id: str, policy: Policy) -> Pol
     return apply_risk_appetite(policy, appetite)
 
 
-async def _call_model(provider, payload: dict, model: str | None) -> tuple[dict | None, str | None]:
+async def _call_model(provider, payload, model, request, deadline):
     call_payload = {**payload, "model": model} if model else payload
+    task = asyncio.create_task(provider.chat_completion(call_payload))
     try:
-        return await provider.chat_completion(call_payload), None
+        async with asyncio.timeout_at(deadline):
+            while not task.done():
+                await asyncio.wait({task}, timeout=0.25)
+                if not task.done() and await request.is_disconnected():
+                    return None, ProviderError("Client disconnected.", "client_disconnected", 499)
+            return task.result(), None
+    except TimeoutError:
+        return None, ProviderError("Gateway inference deadline reached.", "gateway_deadline", 504)
     except ProviderError as exc:
-        return None, str(exc)
+        return None, exc
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
 
 @router.post("/v1/chat/completions")
 @router.post("/v1/demo/chat/completions")
 async def chat_completions(request: Request):
+    request_id = request.headers.get("x-request-id") or str(uuid.uuid4())
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", request_id):
+        raise HTTPException(400, "Invalid request ID")
+    headers = {"X-Request-ID": request_id}
+    try:
+        async with asyncio.timeout(45):
+            return await _complete(request, request_id)
+    except TimeoutError:
+        raise HTTPException(504, "Gateway request deadline reached.", headers=headers) from None
+    except SQLAlchemyError:
+        raise HTTPException(503, "Audit storage unavailable.", headers=headers) from None
+    except HTTPException as exc:
+        exc.headers = {**(exc.headers or {}), **headers}
+        raise
+
+
+async def _complete(request: Request, request_id: str):
+    deadline = asyncio.get_running_loop().time() + 35
     handler_start = time.perf_counter()
     # The explicit demo route uses a local deterministic provider, but still
     # runs through this same governance, remediation, and audit pipeline.
@@ -164,7 +197,6 @@ async def chat_completions(request: Request):
 
     if body.get("n", 1) != 1 or body.get("stream", False):
         raise HTTPException(status_code=422, detail="Only one non-streaming completion is supported")
-    request_id = request.headers.get("x-request-id", str(uuid.uuid4()))
     identity = principal(request)
     tenant_id = _resolve_tenant(request, body)
     if identity:
@@ -191,6 +223,18 @@ async def chat_completions(request: Request):
     turn_id = _turn_id(body)
     sessionmaker = request.app.state.sessionmaker
     start = time.perf_counter()
+
+    async with sessionmaker() as session:
+        previous = await session.scalar(select(AuditEvent.id).where(
+            AuditEvent.tenant_id == tenant_id, AuditEvent.request_id == request_id,
+            AuditEvent.kind == "request").limit(1))
+        if previous is not None:
+            raise HTTPException(409, "This request ID has already been used.")
+        session.add(RequestReservation(tenant_id=tenant_id, request_id=request_id))
+        try:
+            await session.commit()
+        except IntegrityError:
+            raise HTTPException(409, "This request ID has already been reserved.") from None
 
     policy = await _effective_policy(sessionmaker, tenant_id, base_policy)
 
@@ -239,10 +283,10 @@ async def chat_completions(request: Request):
         else requested_model
     )
     provider_start = time.perf_counter()
-    upstream_response, error = await _call_model(provider, upstream_payload, first_model)
+    upstream_response, error = await _call_model(provider, upstream_payload, first_model, request, deadline)
     provider_seconds = time.perf_counter() - provider_start
     if error is None and (not isinstance(upstream_response, dict) or _message(upstream_response) is None):
-        error = "Provider returned an invalid completion"
+        error = ProviderError("Provider returned an invalid completion")
     if error is None and isinstance(upstream_response, dict):
         model_used = upstream_response.get("model") or first_model
     else:
@@ -264,7 +308,7 @@ async def chat_completions(request: Request):
     ):
         provider_start = time.perf_counter()
         escalated_response, escalated_error = await _call_model(
-            provider, upstream_payload, policy.model_routing.escalation_model
+            provider, upstream_payload, policy.model_routing.escalation_model, request, deadline
         )
         provider_seconds += time.perf_counter() - provider_start
         calls.append(escalated_response)
@@ -354,6 +398,18 @@ async def chat_completions(request: Request):
     for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
         values = [item.get(key) if isinstance(item, dict) else None for item in reported]
         usage[key] = sum(values) if all(type(value) is int and value >= 0 for value in values) else None
+    if error:
+        request_action["error_code"] = error.code
+        request_action["http_status"] = error.status
+    if all(isinstance(usage[key], int) for key in ("prompt_tokens", "completion_tokens", "total_tokens")):
+        remainder = usage["total_tokens"] - usage["prompt_tokens"] - usage["completion_tokens"]
+        if remainder > 0:
+            usage["unattributed_provider_tokens"] = remainder
+    for field, detail in (("prompt_tokens_details", "cached_tokens"), ("completion_tokens_details", "reasoning_tokens")):
+        parts = [item.get(field) if isinstance(item, dict) else None for item in reported]
+        values = [part.get(detail) if isinstance(part, dict) else None for part in parts]
+        if all(type(value) is int and value >= 0 for value in values):
+            usage[field] = {detail: sum(values)}
     request_action["provider_ms"] = round(provider_seconds * 1000, 2)
     request_action["provider_calls"] = len(calls)
     request_action["usage"] = usage
@@ -377,7 +433,7 @@ async def chat_completions(request: Request):
                 conversation_id=conversation_id,
                 turn_id=turn_id,
                 latency_ms=latency_ms,
-                error=error,
+                error=str(error) if error else None,
                 action=request_action or None,
             ), commit=False
         )
@@ -425,7 +481,7 @@ async def chat_completions(request: Request):
         await session.commit()
 
     if error is not None:
-        raise HTTPException(status_code=502, detail=f"upstream provider error: {error}")
+        raise HTTPException(error.status, str(error), headers={"X-ControlPlane-Error": error.code})
 
     assert upstream_response is not None
     upstream_response["usage"] = usage

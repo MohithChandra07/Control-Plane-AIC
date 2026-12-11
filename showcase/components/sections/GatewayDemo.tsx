@@ -36,7 +36,7 @@ type AuditVerification = "not_checked" | "checking" | "confirmed" | "not_found" 
 type ChatResponse = {
   choices?: Array<{ message?: { role?: string; content?: string | null; tool_calls?: unknown[] } }>;
   model?: string;
-  usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
+  usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number; unattributed_provider_tokens?: number };
   controlplane?: GatewayMetadata;
 };
 
@@ -102,6 +102,7 @@ export function GatewayDemo() {
 
     try {
       const response = await fetch("/api/gateway/chat", {
+        signal: AbortSignal.timeout(55_000),
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -116,7 +117,10 @@ export function GatewayDemo() {
 
       setHttpStatus(response.status);
       const payload: unknown = await response.json().catch(() => null);
-      if (!response.ok) throw new Error(stringifyError(payload) || `Gateway request failed (${response.status}).`);
+      if (!response.ok) {
+        const id = response.headers.get("X-Request-ID");
+        throw new Error(`${stringifyError(payload)}${id ? " · Request " + id : ""}`);
+      }
       if (!payload || typeof payload !== "object") throw new Error("The gateway response was not valid JSON.");
 
       const data = payload as ChatResponse;
@@ -134,6 +138,7 @@ export function GatewayDemo() {
         const requestId = data.controlplane.request_id;
         const auditResponse = await fetch(`/api/gateway/receipt/${encodeURIComponent(requestId)}?policy=${tenantId}`, {
           method: "GET",
+          signal: AbortSignal.timeout(12_000),
           cache: "no-store",
           headers: { Accept: "application/json" },
         });
@@ -331,6 +336,7 @@ export function GatewayDemo() {
                   <div><dt>Audit persistence</dt><dd>{typeof metadata.audit_ms === "number" ? `${metadata.audit_ms.toFixed(0)} ms` : "Unavailable"}</dd></div>
                   <div><dt>Input tokens</dt><dd>{result.usage?.prompt_tokens ?? "Unavailable"}</dd></div>
                   <div><dt>Output tokens</dt><dd>{result.usage?.completion_tokens ?? "Unavailable"}</dd></div>
+                  {result.usage?.unattributed_provider_tokens != null && <div><dt>Unattributed provider tokens</dt><dd>{result.usage.unattributed_provider_tokens}</dd></div>}
                   <div><dt>Total provider tokens</dt><dd>{result.usage?.total_tokens ?? "Unavailable"}</dd></div>
                   <div><dt className="text-[10px] uppercase tracking-[0.14em] text-white/35">Claims evaluated</dt><dd className="mt-1 font-mono text-xs text-white/75">{metadata.claims?.length ?? 0}</dd></div>
                   <div><dt className="text-[10px] uppercase tracking-[0.14em] text-white/35">Injection detections</dt><dd className="mt-1 font-mono text-xs text-white/75">{metadata.injection_scan === "skipped" ? "Skipped · no untrusted content" : metadata.injection_scan === "executed" ? `Scanned · ${metadata.injection_detections?.length ?? 0} flagged messages` : "Scan status unavailable"}</dd></div>
