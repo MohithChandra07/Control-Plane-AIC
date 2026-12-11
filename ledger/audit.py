@@ -5,11 +5,7 @@ canonical field values (sha256). Recomputing the chain and comparing against
 stored hashes makes any retroactive edit or deletion of a row evident —
 that's the tamper-evidence property required by spec §16.
 
-Concurrency note: this implementation reads the latest hash and inserts the
-next row without a database-level lock, which is sufficient for this
-prototype's demo/eval workloads (effectively one writer at a time). A
-production deployment with concurrent writers would need SELECT ... FOR
-UPDATE (or a single-writer queue) to make the chain race-free.
+PostgreSQL writers serialize appends with a transaction-scoped advisory lock.
 """
 
 from __future__ import annotations
@@ -19,7 +15,7 @@ import json
 from dataclasses import dataclass, field
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ledger.models import AuditEvent
@@ -89,7 +85,11 @@ class AuditLedger:
         row = result.scalar_one_or_none()
         return row or GENESIS_HASH
 
-    async def record(self, record: AuditRecord) -> AuditEvent:
+    async def record(self, record: AuditRecord, *, commit: bool = True) -> AuditEvent:
+        if self._session.get_bind().dialect.name == "postgresql":
+            # One global chain, including genesis. Locking its last row would
+            # leave the empty-ledger case unprotected.
+            await self._session.execute(text("SELECT pg_advisory_xact_lock(478219401)"))
         prev_hash = await self._latest_hash()
         digest = hashlib.sha256(_canonical_payload(record, prev_hash).encode()).hexdigest()
 
@@ -115,8 +115,9 @@ class AuditLedger:
             hash=digest,
         )
         self._session.add(event)
-        await self._session.commit()
-        await self._session.refresh(event)
+        await self._session.flush()
+        if commit:
+            await self._session.commit()
         return event
 
 

@@ -123,10 +123,21 @@ def test_scene5_retry_storm_trips_cost_breaker(tmp_path):
 # --- Scene 6: cheap-model reroute validated by checker ---
 
 
-def test_scene6_flagged_cheap_response_reroutes_to_escalation_model(tmp_path):
+def _configure_two_models(monkeypatch):
+    from policy.loader import load_all_policies
+
+    policies = load_all_policies()
+    routing = policies["customer_support"].model_routing
+    routing.cheap_model = "gpt-4o-mini"
+    routing.escalation_model = "gpt-4o"
+    monkeypatch.setattr("gateway.main.load_all_policies", lambda: policies)
+
+
+def test_scene6_flagged_cheap_response_reroutes_to_escalation_model(tmp_path, monkeypatch):
     db_path = tmp_path / "audit.db"
     cheap_response = _completion("Your refund processing will definitely take 2 hours.")  # contradicts corpus
     escalation_response = _completion("Refund processing takes 5 to 7 business days after approval.")  # grounded
+    _configure_two_models(monkeypatch)
     provider = ByModelProvider({"gpt-4o-mini": cheap_response, "gpt-4o": escalation_response})
     app = create_app(provider=provider, engine=_sqlite_engine(db_path), run_migrations=True)
 
@@ -144,9 +155,10 @@ def test_scene6_flagged_cheap_response_reroutes_to_escalation_model(tmp_path):
     assert "2 hours" not in body["choices"][0]["message"]["content"]
 
 
-def test_scene6_no_reroute_when_cheap_model_passes(tmp_path):
+def test_scene6_no_reroute_when_cheap_model_passes(tmp_path, monkeypatch):
     db_path = tmp_path / "audit.db"
     cheap_response = _completion("Thanks for reaching out! How can I help you today?")
+    _configure_two_models(monkeypatch)
     provider = ByModelProvider({"gpt-4o-mini": cheap_response})
     app = create_app(provider=provider, engine=_sqlite_engine(db_path), run_migrations=True)
 

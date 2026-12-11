@@ -24,6 +24,7 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
+from gateway.access import hosted
 from ledger.models import Base
 
 
@@ -116,6 +117,9 @@ def get_database_url() -> str:
         or os.environ.get("DATABASE_URL")
     )
 
+    if hosted():
+        if not database_url or not database_url.startswith(("postgres://", "postgresql://", "postgresql+asyncpg://")):
+            raise RuntimeError("Hosted services require an explicit PostgreSQL database URL.")
     return normalize_database_url(database_url)
 
 
@@ -134,10 +138,10 @@ def get_engine(database_url: str | None = None) -> AsyncEngine:
     # continues to work without forced SSL.
     if (
         "asyncpg" in norm_url
-        and "localhost" not in norm_url
-        and "127.0.0.1" not in norm_url
+        and urlsplit(norm_url).hostname not in {"localhost", "127.0.0.1", "::1"}
     ):
-        connect_args["ssl"] = "require"
+        ssl = dict(parse_qsl(urlsplit(norm_url).query)).get("ssl")
+        connect_args["ssl"] = ssl if ssl in {"verify-ca", "verify-full"} else "require"
 
     return create_async_engine(
         norm_url,
